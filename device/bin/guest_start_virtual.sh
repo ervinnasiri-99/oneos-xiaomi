@@ -25,10 +25,12 @@ chmod 0666 "$BDIR/binder" "$BDIR/hwbinder" "$BDIR/vndbinder" 2>/dev/null || true
 mkdir -p "$GDATA/oneos_bin" "$GDATA/system/environ" "$GDATA/local/tmp" "$BASE/logs"
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
-if [ -x "$BASE/bin/oneos-headless-composer3" ]; then
-    cp -f "$BASE/bin/oneos-headless-composer3" "$GDATA/oneos_bin/oneos-headless-composer3"
-    chmod 0755 "$GDATA/oneos_bin/oneos-headless-composer3"
-fi
+for helper in oneos-headless-composer3 oneos-zygote-launcher; do
+    if [ -x "$BASE/bin/$helper" ]; then
+        cp -f "$BASE/bin/$helper" "$GDATA/oneos_bin/$helper"
+        chmod 0755 "$GDATA/oneos_bin/$helper"
+    fi
+done
 
 echo "[$(date '+%F %T')] Phase 1 isolated AOSP 16 pivot_root test: guest=$GUEST" > "$LOG"
 
@@ -59,10 +61,16 @@ set +e
         fi
     done
 
-    # Bind /sys and /dev, then shadow /dev/binderfs with our ISOLATED binderfs
+    # Bind /sys and /dev, shadow /dev/binderfs with ISOLATED binderfs,
+    # and shadow /dev/socket with an ISOLATED tmpfs (only logdw bridged; zero access to host zygote/property_service/vold!)
     \"\$BB\" mount --rbind /sys \"\$ROOTFS/sys\"
     \"\$BB\" mount --rbind /dev \"\$ROOTFS/dev\"
     \"\$BB\" mount --bind \"\$BDIR\" \"\$ROOTFS/dev/binderfs\"
+    \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/dev/socket\"
+    if [ -S /dev/socket/logdw ]; then
+        touch \"\$ROOTFS/dev/socket/logdw\"
+        \"\$BB\" mount --bind /dev/socket/logdw \"\$ROOTFS/dev/socket/logdw\"
+    fi
 
     # Bind isolated guest /data (never host /data!)
     \"\$BB\" mount --bind \"\$GDATA\" \"\$ROOTFS/data\"
@@ -75,6 +83,17 @@ set +e
     \"\$GBB\" mount --bind /dev/null /proc/sysrq-trigger
     \"\$GBB\" umount -l /postinstall
     \"\$GBB\" mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+
+    # Prepare isolated guest /data_mirror, /data/data, dalvik-cache, and /storage
+    mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/system /data/media/0 /data/misc/profiles/cur /data/misc/profiles/ref
+    \"\$GBB\" mount --bind /data/user/0 /data/data 2>/dev/null || true
+    \"\$GBB\" mount -t tmpfs tmpfs /data_mirror 2>/dev/null || true
+    mkdir -p /data_mirror/data_ce/null/0 /data_mirror/data_de/null/0 /data_mirror/cur_profiles /data_mirror/ref_profiles
+    \"\$GBB\" mount --bind /data/user/0 /data_mirror/data_ce/null/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/user_de/0 /data_mirror/data_de/null/0 2>/dev/null || true
+    \"\$GBB\" mount -t tmpfs tmpfs /storage 2>/dev/null || true
+    mkdir -p /storage/emulated/0
+    \"\$GBB\" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
 
     export PATH=/system/bin:/system/xbin
     export TMPDIR=/data/local/tmp
@@ -130,21 +149,40 @@ set +e
         [ -n \"\$ALLOC_PID\" ] && kill -0 \$ALLOC_PID 2>/dev/null && echo \"AOSP16_ALLOC_ALIVE=1 pid=\$ALLOC_PID\" || echo 'AOSP16_ALLOC_ALIVE=0'
     fi
 
-    echo '=== AOSP 16 ISOLATED SURFACEFLINGER (4s) ==='
+    echo '=== AOSP 16 ISOLATED SURFACEFLINGER ==='
     /system/bin/surfaceflinger > /data/local/tmp/sf.log 2>&1 &
     SF_PID=\$!
-    sleep 4
+    sleep 3
     if kill -0 \$SF_PID 2>/dev/null; then
         echo \"AOSP16_SF_ALIVE=1 pid=\$SF_PID\"
     else
         echo 'AOSP16_SF_ALIVE=0'
     fi
+
+    # 5. Launch isolated AOSP 16 zygote + system_server (10s probe, own PGID for clean group kill)
+    ZYG_PID=""
+    if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
+        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (10s) ==='
+        /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
+        ZYG_PID=\$!
+        sleep 10
+        kill -0 \$ZYG_PID 2>/dev/null && echo \"AOSP16_ZYGOTE_ALIVE=1 pid=\$ZYG_PID\" || echo 'AOSP16_ZYGOTE_ALIVE=0'
+        echo '=== ISOLATED ZYGOTE LOG ==='
+        head -n 25 /data/local/tmp/zygote.log 2>/dev/null || true
+    fi
+
     echo '=== ISOLATED SERVICE LIST ==='
-    timeout 3 /system/bin/service list 2>&1 | head -n 20 || true
+    timeout 3 /system/bin/service list 2>&1 | head -n 40 || true
     echo '=== ISOLATED SF DISPLAYS ==='
     timeout 3 /system/bin/dumpsys SurfaceFlinger --display-id 2>&1 | head -n 10 || true
-    echo '=== HC3 LOG ==='
-    head -n 20 /data/local/tmp/hc3.log 2>/dev/null || true
+
+    # Clean group kill of zygote + forked system_server, then SF/HC3/Alloc/SM
+    if [ -n \"\$ZYG_PID\" ]; then
+        kill -TERM -\"\$ZYG_PID\" 2>/dev/null || kill -TERM \"\$ZYG_PID\" 2>/dev/null || true
+        sleep 0.5
+        kill -KILL -\"\$ZYG_PID\" 2>/dev/null || kill -KILL \"\$ZYG_PID\" 2>/dev/null || true
+        wait \"\$ZYG_PID\" 2>/dev/null || true
+    fi
     kill -TERM \$SF_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && kill -TERM \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && kill -TERM \$ALLOC_PID 2>/dev/null || true

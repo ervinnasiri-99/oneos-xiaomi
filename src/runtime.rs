@@ -67,30 +67,32 @@ pub fn deploy_runtime(adb: &AdbClient, repo_dir: &Path) -> Result<()> {
     }
 
     // Deploy compiled ARM64 native helpers if present
-    let hc3_local = repo_dir
-        .join("device")
-        .join("native")
-        .join("out")
-        .join("oneos-headless-composer3");
-    if hc3_local.is_file() {
-        let bytes = fs::read(&hc3_local)
-            .with_context(|| format!("Failed to read {}", hc3_local.display()))?;
-        let expected = sha256_hex(&bytes);
-        let stage_remote = "/data/local/tmp/.oneos_stage_hc3";
-        adb.push(&hc3_local, stage_remote)?;
-        let actual = adb
-            .su_script(&format!(
-                "mv -f {stage_remote} {DEVICE_BIN}/oneos-headless-composer3\nchmod 0755 {DEVICE_BIN}/oneos-headless-composer3\nchown 0:0 {DEVICE_BIN}/oneos-headless-composer3\nsha256sum {DEVICE_BIN}/oneos-headless-composer3 | awk '{{print $1}}'"
-            ))?
-            .trim()
-            .to_string();
-        if actual != expected {
-            bail!("SHA-256 mismatch for oneos-headless-composer3: expected {expected}, got {actual}");
+    for bin_name in ["oneos-headless-composer3", "oneos-zygote-launcher"] {
+        let local_bin = repo_dir
+            .join("device")
+            .join("native")
+            .join("out")
+            .join(bin_name);
+        if local_bin.is_file() {
+            let bytes = fs::read(&local_bin)
+                .with_context(|| format!("Failed to read {}", local_bin.display()))?;
+            let expected = sha256_hex(&bytes);
+            let stage_remote = format!("/data/local/tmp/.oneos_stage_{bin_name}");
+            adb.push(&local_bin, &stage_remote)?;
+            let actual = adb
+                .su_script(&format!(
+                    "mv -f {stage_remote} {DEVICE_BIN}/{bin_name}\nchmod 0755 {DEVICE_BIN}/{bin_name}\nchown 0:0 {DEVICE_BIN}/{bin_name}\nsha256sum {DEVICE_BIN}/{bin_name} | awk '{{print $1}}'"
+                ))?
+                .trim()
+                .to_string();
+            if actual != expected {
+                bail!("SHA-256 mismatch for {bin_name}: expected {expected}, got {actual}");
+            }
+            println!(
+                "[OK] deployed {DEVICE_BIN}/{bin_name} (sha256: {}..)",
+                &expected[..12]
+            );
         }
-        println!(
-            "[OK] deployed {DEVICE_BIN}/oneos-headless-composer3 (sha256: {}..)",
-            &expected[..12]
-        );
     }
     Ok(())
 }
