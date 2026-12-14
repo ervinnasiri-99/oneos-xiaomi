@@ -131,13 +131,13 @@ mod tests {
     #[test]
     fn redacts_ip_mac_imei_and_props() {
         let sample = "\
-192.168.1.101:36969 device
+192.0.2.10:5555 device
 ro.serialno=ABC123456
 wifi_mac=aa:bb:cc:dd:ee:ff
 device_num=359876543210987
 Display 4627039422300187648 (HWC display 0)";
         let got = redact_pii(sample);
-        assert!(!got.contains("192.168.1.101"));
+        assert!(!got.contains("192.0.2.10"));
         assert!(!got.contains("ABC123456"));
         assert!(!got.contains("aa:bb:cc:dd:ee:ff"));
         assert!(!got.contains("359876543210987"));

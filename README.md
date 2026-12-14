@@ -32,4 +32,11 @@ cargo run -- stop
 cargo run -- cleanup
 ```
 
+## Doğrulanan Durum (`charoite`, HyperOS 3 / Android 16 / SELinux `Enforcing`)
+- **Faz 0 (Tamamlandı):** Salt-okunur donanım/çekirdek/HAL denetimi (`oneos-mi audit`).
+- **Faz 1 & 1.5 (Tamamlandı — Sıfır Reboot):**
+  - İzole `binderfs`, özel `unshare -m` + `pivot_root`, izole `/dev/socket` (`oneos-prop-sink`), `u:r:bpfloader:s0` izole `bpffs` (`oneos-bpf-clone`), RAM-içi izole `KeyStore2` / `apexservice` (`oneos-apex-stub`), `u:r:hal_graphics_allocator_default:s0` Mali-G57 GPU allocator ve sıfır-donanım-temaslı `oneos-headless-composer3`.
+  - AOSP 16 (`BP2A.250605.031.A3`) izole konteyneri **253 aktif servis**, `FinishBooting`, `com.android.systemui`, `com.android.settings` ve canlı `1080×2392` `screencap -p` çıktısıyla host HyperOS 3'e dokunmadan doğrulandı.
+- **Faz 2 (Sırada):** Çift güvenlik watchdog'u (`Ses+ & Ses-` 3 sn donanım tuşu + 60 sn otomatik geri dönüş) ve host servislerini kapatmayan tam ekran görüntü devri.
+
 Detaylı güvenlik politikası için [SECURITY.md](SECURITY.md) dosyasına bakın.
