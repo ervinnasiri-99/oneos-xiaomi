@@ -67,7 +67,12 @@ pub fn deploy_runtime(adb: &AdbClient, repo_dir: &Path) -> Result<()> {
     }
 
     // Deploy compiled ARM64 native helpers if present
-    for bin_name in ["oneos-headless-composer3", "oneos-zygote-launcher"] {
+    for bin_name in [
+        "oneos-headless-composer3",
+        "oneos-zygote-launcher",
+        "oneos-prop-sink",
+        "oneos-apex-stub",
+    ] {
         let local_bin = repo_dir
             .join("device")
             .join("native")

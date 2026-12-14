@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int create_unix_socket(const char *name, mode_t mode) {
@@ -39,6 +40,9 @@ static int create_unix_socket(const char *name, mode_t mode) {
     }
     chmod(path, mode);
     chown(path, 0, 1000); /* root:system */
+    /* Label socket so SELinux Enforcing allows u:r:system_server:s0 to connect */
+    const char *se_ctx = "u:object_r:zygote_socket:s0";
+    setxattr(path, "security.selinux", se_ctx, strlen(se_ctx) + 1, 0);
 
     if (listen(fd, 8) < 0) {
         fprintf(stderr, "[oneos-zygote] listen(%s) failed: %s\n", path, strerror(errno));
@@ -62,11 +66,29 @@ static int create_unix_socket(const char *name, mode_t mode) {
 }
 
 int main(void) {
-    /* Put zygote + forked system_server into their own session/pgid for clean group kill */
-    setsid();
+    /* Do NOT call setsid(): ZygoteInit.main() calls Os.setpgid(0, 0), which returns
+     * EPERM if the process is already a session leader. ZygoteInit creates its own
+     * process group automatically so `kill -KILL -$ZYG_PID` still reaps the whole group. */
 
-    if (create_unix_socket("zygote", 0660) < 0) return 1;
-    if (create_unix_socket("usap_pool_primary", 0660) < 0) return 2;
+    /* Android Zygote FileDescriptorTable::Create aborts if stdout/stderr point to a
+     * regular file (like zygote.log) or if unexpected FDs are open. Redirect 0/1/2
+     * to /dev/null and close all FDs >= 3 before creating the zygote sockets! */
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, 0);
+        dup2(devnull, 1);
+        dup2(devnull, 2);
+        if (devnull > 2) close(devnull);
+    }
+    for (int fd = 3; fd < 1024; fd++) {
+        close(fd);
+    }
+
+    if (create_unix_socket("zygote", 0666) < 0) return 1;
+    if (create_unix_socket("usap_pool_primary", 0666) < 0) return 2;
+    /* Route zygote_secondary -> zygote so 64_32 SystemServer handshake answers immediately */
+    unlink("/dev/socket/zygote_secondary");
+    symlink("/dev/socket/zygote", "/dev/socket/zygote_secondary");
 
     char *argv[] = {
         "/system/bin/app_process64",
@@ -77,9 +99,6 @@ int main(void) {
         "--socket-name=zygote",
         NULL
     };
-    fprintf(stderr, "[oneos-zygote] execv /system/bin/app_process64 ...\n");
-    fflush(stderr);
     execv(argv[0], argv);
-    fprintf(stderr, "[oneos-zygote] FATAL: execv failed: %s\n", strerror(errno));
     return 127;
 }

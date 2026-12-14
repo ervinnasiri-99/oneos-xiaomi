@@ -60,16 +60,23 @@ if ! awk -v p="$ROOTFS" '$5 == p' /proc/self/mountinfo | grep -q .; then
     mount_ro_img "$IMG" "$ROOTFS"
 fi
 
-# Extract & mount required AOSP 16 APEX payloads (starting with com.android.i18n)
-for apex_name in com.android.i18n; do
+# Extract & mount required AOSP 16 APEX payloads (.apex or compressed .capex)
+for apex_name in com.android.i18n com.android.nfcservices; do
     _apex_file="$ROOTFS/system/apex/${apex_name}.apex"
+    _capex_file="$ROOTFS/system/apex/${apex_name}.capex"
     _payload="$GAPEX/${apex_name}.payload.img"
     _mnt="$GAPEX/${apex_name}"
-    if [ -f "$_apex_file" ]; then
+    if [ -f "$_apex_file" ] || [ -f "$_capex_file" ]; then
         mkdir -p "$_mnt"
         if [ ! -f "$_payload" ]; then
             echo "Extracting APEX payload: $apex_name"
-            "$BB" unzip -p "$_apex_file" apex_payload.img > "$_payload.tmp"
+            if [ -f "$_apex_file" ]; then
+                "$BB" unzip -p "$_apex_file" apex_payload.img > "$_payload.tmp"
+            else
+                "$BB" unzip -p "$_capex_file" original_apex > "$_payload.orig.apex"
+                "$BB" unzip -p "$_payload.orig.apex" apex_payload.img > "$_payload.tmp"
+                rm -f "$_payload.orig.apex"
+            fi
             mv -f "$_payload.tmp" "$_payload"
         fi
         mount_ro_img "$_payload" "$_mnt"

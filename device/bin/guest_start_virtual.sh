@@ -25,7 +25,7 @@ chmod 0666 "$BDIR/binder" "$BDIR/hwbinder" "$BDIR/vndbinder" 2>/dev/null || true
 mkdir -p "$GDATA/oneos_bin" "$GDATA/system/environ" "$GDATA/local/tmp" "$BASE/logs"
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
-for helper in oneos-headless-composer3 oneos-zygote-launcher; do
+for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub; do
     if [ -x "$BASE/bin/$helper" ]; then
         cp -f "$BASE/bin/$helper" "$GDATA/oneos_bin/$helper"
         chmod 0755 "$GDATA/oneos_bin/$helper"
@@ -44,21 +44,28 @@ set +e
 
     \"\$BB\" mount --make-rprivate /
 
-    # Bind host read-only hardware/APEX layers into guest rootfs (private namespace only)
-    for d in vendor vendor_dlkm odm apex linkerconfig; do
+    # Bind host read-only hardware/linker layers into guest rootfs (private namespace only)
+    for d in vendor vendor_dlkm odm linkerconfig; do
         if [ -d \"/\$d\" ] && [ -d \"\$ROOTFS/\$d\" ]; then
             \"\$BB\" mount --rbind \"/\$d\" \"\$ROOTFS/\$d\"
             \"\$BB\" mount --make-rslave \"\$ROOTFS/\$d\" 2>/dev/null || true
         fi
     done
 
-    # Overlay guest-specific APEX payloads (e.g. com.android.i18n) ONLY inside this private namespace
+    # Build a private guest /apex tmpfs (never mutates host /apex!):
+    # bind all host /apex/* entries, then overlay guest-specific APEXes (e.g. com.android.i18n, com.android.nfcservices)
+    \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/apex\"
+    for hx in /apex/*; do
+        [ -d \"\$hx\" ] || continue
+        hx_name=\$(basename \"\$hx\")
+        mkdir -p \"\$ROOTFS/apex/\$hx_name\"
+        \"\$BB\" mount --bind \"\$hx\" \"\$ROOTFS/apex/\$hx_name\"
+    done
     for ax in '$GDIR/apex'/com.android.*; do
         [ -d \"\$ax\" ] || continue
         ax_name=\$(basename \"\$ax\")
-        if [ -d \"\$ROOTFS/apex/\$ax_name\" ]; then
-            \"\$BB\" mount --bind \"\$ax\" \"\$ROOTFS/apex/\$ax_name\"
-        fi
+        mkdir -p \"\$ROOTFS/apex/\$ax_name\"
+        \"\$BB\" mount --bind \"\$ax\" \"\$ROOTFS/apex/\$ax_name\"
     done
 
     # Bind /sys and /dev, shadow /dev/binderfs with ISOLATED binderfs,
@@ -67,13 +74,24 @@ set +e
     \"\$BB\" mount --rbind /dev \"\$ROOTFS/dev\"
     \"\$BB\" mount --bind \"\$BDIR\" \"\$ROOTFS/dev/binderfs\"
     \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/dev/socket\"
-    if [ -S /dev/socket/logdw ]; then
-        touch \"\$ROOTFS/dev/socket/logdw\"
-        \"\$BB\" mount --bind /dev/socket/logdw \"\$ROOTFS/dev/socket/logdw\"
-    fi
+    for lsock in logdw logdr; do
+        if [ -S \"/dev/socket/\$lsock\" ]; then
+            touch \"\$ROOTFS/dev/socket/\$lsock\"
+            \"\$BB\" mount --bind \"/dev/socket/\$lsock\" \"\$ROOTFS/dev/socket/\$lsock\"
+        fi
+    done
 
     # Bind isolated guest /data (never host /data!)
     \"\$BB\" mount --bind \"\$GDATA\" \"\$ROOTFS/data\"
+
+    # Scrub system-server-only initializer classes from preloaded-classes (read-only image untouched!)
+    if [ -f \"\$ROOTFS/system/etc/preloaded-classes\" ]; then
+        \"\$BB\" grep -vE \
+            '^android\.app\.SystemServiceRegistry|^android\.telecom\.TelecomFrameworkInitializer|^android\.telephony\.TelephonyFrameworkInitializer|^android\.telephony\.TelephonyServicesInitializer|^android\.npumanager\.NpuManagerFrameworkInitializer|^android\.content\.pm\.webapp\.WebAppFrameworkInitializer|^android\.nfc\.NfcFrameworkInitializer' \
+            \"\$ROOTFS/system/etc/preloaded-classes\" > \"\$GDATA/preloaded-classes.clean\" 2>/dev/null || true
+        chmod 0644 \"\$GDATA/preloaded-classes.clean\" 2>/dev/null || true
+        \"\$BB\" mount --bind \"\$GDATA/preloaded-classes.clean\" \"\$ROOTFS/system/etc/preloaded-classes\"
+    fi
 
     # Pivot into AOSP 16 rootfs and detach host root completely
     cd \"\$ROOTFS\"
@@ -84,7 +102,10 @@ set +e
     \"\$GBB\" umount -l /postinstall
     \"\$GBB\" mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 
-    # Prepare isolated guest /data_mirror, /data/data, dalvik-cache, and /storage
+    # Prepare isolated guest /mnt, /data_mirror, /data/data, dalvik-cache, and /storage
+    \"\$GBB\" mount -t tmpfs -o mode=0755 tmpfs /mnt 2>/dev/null || true
+    mkdir -p /mnt/user/0/emulated /mnt/installer/0/emulated /mnt/androidwritable/0/emulated /mnt/pass_through/0/emulated
+    \"\$GBB\" mount --make-shared /mnt 2>/dev/null || true
     mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/system /data/media/0 /data/misc/profiles/cur /data/misc/profiles/ref
     \"\$GBB\" mount --bind /data/user/0 /data/data 2>/dev/null || true
     \"\$GBB\" mount -t tmpfs tmpfs /data_mirror 2>/dev/null || true
@@ -94,6 +115,7 @@ set +e
     \"\$GBB\" mount -t tmpfs tmpfs /storage 2>/dev/null || true
     mkdir -p /storage/emulated/0
     \"\$GBB\" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null || true
 
     export PATH=/system/bin:/system/xbin
     export TMPDIR=/data/local/tmp
@@ -159,20 +181,67 @@ set +e
         echo 'AOSP16_SF_ALIVE=0'
     fi
 
-    # 5. Launch isolated AOSP 16 zygote + system_server (10s probe, own PGID for clean group kill)
-    ZYG_PID=""
-    if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
-        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (10s) ==='
-        /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
-        ZYG_PID=\$!
-        sleep 10
-        kill -0 \$ZYG_PID 2>/dev/null && echo \"AOSP16_ZYGOTE_ALIVE=1 pid=\$ZYG_PID\" || echo 'AOSP16_ZYGOTE_ALIVE=0'
-        echo '=== ISOLATED ZYGOTE LOG ==='
-        head -n 25 /data/local/tmp/zygote.log 2>/dev/null || true
+    # Label isolated guest /data and /dev/socket for SELinux Enforcing (host untouched!)
+    chcon -R u:object_r:system_data_file:s0 /data 2>/dev/null || true
+    chcon u:object_r:socket_device:s0 /dev/socket 2>/dev/null || true
+    chcon u:object_r:binder_device:s0 /dev/binderfs/binder /dev/binderfs/hwbinder /dev/binderfs/vndbinder 2>/dev/null || true
+    chown 1000:1000 /data/system /data/misc 2>/dev/null || true
+    chmod 0775 /data/system /data/misc 2>/dev/null || true
+
+    # Start sandboxed property_service sink + read-only apexservice stub (never touches host!)
+    PROP_PID=""
+    if [ -x /data/oneos_bin/oneos-prop-sink ]; then
+        /data/oneos_bin/oneos-prop-sink > /data/local/tmp/prop_sink.log 2>&1 &
+        PROP_PID=\$!
+        sleep 0.2
+    fi
+    APEX_PID=""
+    if [ -x /data/oneos_bin/oneos-apex-stub ]; then
+        /data/oneos_bin/oneos-apex-stub > /data/local/tmp/apex_stub.log 2>&1 &
+        APEX_PID=\$!
+        sleep 0.2
+    fi
+    INSTALLD_PID=""
+    if [ -x /system/bin/installd ]; then
+        /system/bin/installd > /data/local/tmp/installd.log 2>&1 &
+        INSTALLD_PID=\$!
+        sleep 0.3
     fi
 
-    echo '=== ISOLATED SERVICE LIST ==='
-    timeout 3 /system/bin/service list 2>&1 | head -n 40 || true
+    # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 45s for first-boot dex2oat + system_server)
+    ZYG_PID=""
+    if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
+        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 45s) ==='
+        /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
+        ZYG_PID=\$!
+        t=0
+        while [ \$t -lt 45 ]; do
+            sleep 3
+            t=\$((t + 3))
+            if ! kill -0 \$ZYG_PID 2>/dev/null; then
+                echo \"[\${t}s] zygote64 exited early\"
+                break
+            fi
+            SVC_CNT=\$(timeout 2 /system/bin/service list 2>/dev/null | wc -l || echo 0)
+            SS_LINE=\$(ps -o pid,ppid,comm,args -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1\":\"\$3}' | tr '\n' ' ')
+            echo \"[\${t}s] services=\$SVC_CNT children=[\$SS_LINE]\"
+            if [ \"\$SVC_CNT\" -ge 20 ]; then
+                echo \"[\${t}s] AOSP 16 system_server registered \$SVC_CNT services!\"
+                break
+            fi
+        done
+        kill -0 \$ZYG_PID 2>/dev/null && echo \"AOSP16_ZYGOTE_ALIVE=1 pid=\$ZYG_PID\" || echo 'AOSP16_ZYGOTE_ALIVE=0'
+        echo '=== ISOLATED ZYGOTE LOGCAT (tail 25) ==='
+        /system/bin/logcat -d --pid=\$ZYG_PID 2>&1 | tail -n 25 || true
+        SS_PID=\$(ps -o pid,ppid -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1; exit}')
+        if [ -n \"\$SS_PID\" ]; then
+            echo \"=== ISOLATED CHILD (pid=\$SS_PID) LOGCAT (tail 30) ===\"
+            /system/bin/logcat -d --pid=\$SS_PID 2>&1 | tail -n 30 || true
+        fi
+    fi
+
+    echo '=== ISOLATED SERVICE LIST (top 50) ==='
+    timeout 3 /system/bin/service list 2>&1 | head -n 50 || true
     echo '=== ISOLATED SF DISPLAYS ==='
     timeout 3 /system/bin/dumpsys SurfaceFlinger --display-id 2>&1 | head -n 10 || true
 
@@ -184,13 +253,22 @@ set +e
         wait \"\$ZYG_PID\" 2>/dev/null || true
     fi
     kill -TERM \$SF_PID 2>/dev/null || true
+    [ -n \"\$INSTALLD_PID\" ] && kill -TERM \$INSTALLD_PID 2>/dev/null || true
+    [ -n \"\$PROP_PID\" ] && kill -TERM \$PROP_PID 2>/dev/null || true
+    [ -n \"\$APEX_PID\" ] && kill -TERM \$APEX_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && kill -TERM \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && kill -TERM \$ALLOC_PID 2>/dev/null || true
     sleep 0.3
     kill -KILL \$SF_PID 2>/dev/null || true
+    [ -n \"\$INSTALLD_PID\" ] && kill -KILL \$INSTALLD_PID 2>/dev/null || true
+    [ -n \"\$PROP_PID\" ] && kill -KILL \$PROP_PID 2>/dev/null || true
+    [ -n \"\$APEX_PID\" ] && kill -KILL \$APEX_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && kill -KILL \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && kill -KILL \$ALLOC_PID 2>/dev/null || true
     wait \$SF_PID 2>/dev/null || true
+    [ -n \"\$INSTALLD_PID\" ] && wait \$INSTALLD_PID 2>/dev/null || true
+    [ -n \"\$PROP_PID\" ] && wait \$PROP_PID 2>/dev/null || true
+    [ -n \"\$APEX_PID\" ] && wait \$APEX_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && wait \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && wait \$ALLOC_PID 2>/dev/null || true
 
