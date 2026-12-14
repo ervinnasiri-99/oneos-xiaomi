@@ -128,7 +128,19 @@ static binder_status_t client_onTransact(
 
         case 5: { /* executeCommands(DisplayCommand[]) -> CommandResultPayload[] */
             write_no_exception(out);
-            AParcel_writeInt32(out, 0); /* empty array */
+            /* Return 1 CommandResultPayload: presentOrValidateResult { display=0, result=Presented(1) } */
+            AParcel_writeInt32(out, 1); /* array len = 1 */
+            AParcel_writeInt32(out, 1); /* non-null CommandResultPayload */
+            AParcel_writeInt32(out, 5); /* union tag = presentOrValidateResult (5) */
+            AParcel_writeInt32(out, 1); /* non-null PresentOrValidate parcelable */
+            int32_t pv_start = AParcel_getDataPosition(out);
+            AParcel_writeInt32(out, 0);
+            AParcel_writeInt64(out, 0); /* display = 0 */
+            AParcel_writeInt32(out, 1); /* Result::Presented = 1 */
+            int32_t pv_end = AParcel_getDataPosition(out);
+            AParcel_setDataPosition(out, pv_start);
+            AParcel_writeInt32(out, pv_end - pv_start);
+            AParcel_setDataPosition(out, pv_end);
             return STATUS_OK;
         }
         case 6:  /* getActiveConfig -> int */

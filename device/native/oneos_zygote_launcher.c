@@ -97,6 +97,7 @@ int main(void) {
         "--zygote",
         "--start-system-server",
         "--socket-name=zygote",
+        "--abi-list=arm64-v8a,armeabi-v7a,armeabi",
         NULL
     };
     execv(argv[0], argv);

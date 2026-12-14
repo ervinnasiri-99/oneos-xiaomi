@@ -25,7 +25,7 @@ chmod 0666 "$BDIR/binder" "$BDIR/hwbinder" "$BDIR/vndbinder" 2>/dev/null || true
 mkdir -p "$GDATA/oneos_bin" "$GDATA/system/environ" "$GDATA/local/tmp" "$BASE/logs"
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
-for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub; do
+for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub oneos-bpf-clone; do
     if [ -x "$BASE/bin/$helper" ]; then
         cp -f "$BASE/bin/$helper" "$GDATA/oneos_bin/$helper"
         chmod 0755 "$GDATA/oneos_bin/$helper"
@@ -33,6 +33,9 @@ for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink one
 done
 
 echo "[$(date '+%F %T')] Phase 1 isolated AOSP 16 pivot_root test: guest=$GUEST" > "$LOG"
+
+# Prevent 100s first-boot sleep in DexOptHelper.requestCopyPreoptedFiles (RAM-only, deleted on exit)
+/data/adb/ksu/bin/resetprop -n sys.cppreopt finished 2>/dev/null || true
 
 set +e
 "$BB" unshare -m /system/bin/sh -c "
@@ -64,13 +67,29 @@ set +e
     for ax in '$GDIR/apex'/com.android.*; do
         [ -d \"\$ax\" ] || continue
         ax_name=\$(basename \"\$ax\")
-        mkdir -p \"\$ROOTFS/apex/\$ax_name\"
-        \"\$BB\" mount --bind \"\$ax\" \"\$ROOTFS/apex/\$ax_name\"
+        if [ \"\$ax_name\" = 'com.android.tethering' ] && [ -d \"\$ROOTFS/apex/com.android.tethering/priv-app\" ] && [ -d \"\$ax/priv-app\" ]; then
+            # Keep host tethering javalib/lib64 (matches host /sys/fs/bpf maps!) and overlay AOSP priv-app + etc (matches AOSP NetworkStack signature + privapp allowlist!)
+            \"\$BB\" mount --bind \"\$ax/priv-app\" \"\$ROOTFS/apex/com.android.tethering/priv-app\"
+            if [ -d \"\$ax/etc\" ] && [ -d \"\$ROOTFS/apex/com.android.tethering/etc\" ]; then
+                \"\$BB\" mount --bind \"\$ax/etc\" \"\$ROOTFS/apex/com.android.tethering/etc\"
+            fi
+        else
+            mkdir -p \"\$ROOTFS/apex/\$ax_name\"
+            \"\$BB\" mount --bind \"\$ax\" \"\$ROOTFS/apex/\$ax_name\"
+        fi
     done
 
-    # Bind /sys and /dev, shadow /dev/binderfs with ISOLATED binderfs,
+    # Bind /sys and /dev, shadow /sys/fs/bpf with a PRIVATE bpffs (cloned map schemas, never locks host maps!),
+    # shadow /dev/binderfs with ISOLATED binderfs,
     # and shadow /dev/socket with an ISOLATED tmpfs (only logdw bridged; zero access to host zygote/property_service/vold!)
     \"\$BB\" mount --rbind /sys \"\$ROOTFS/sys\"
+    if \"\$BB\" mount -t bpf bpffs \"\$ROOTFS/sys/fs/bpf\" 2>/dev/null; then
+        if [ -x \"\$GDATA/oneos_bin/oneos-bpf-clone\" ]; then
+            chcon u:object_r:bpfloader_exec:s0 \"\$GDATA/oneos_bin/oneos-bpf-clone\" 2>/dev/null || true
+            \"\$GDATA/oneos_bin/oneos-bpf-clone\" --dump /sys/fs/bpf | (cd \"\$ROOTFS/sys/fs/bpf\" && /system/bin/runcon u:r:bpfloader:s0 \"\$GDATA/oneos_bin/oneos-bpf-clone\" --apply /sys/fs/bpf) || true
+            \"\$GDATA/oneos_bin/oneos-bpf-clone\" --fixattrs /sys/fs/bpf \"\$ROOTFS/sys/fs/bpf\" || true
+        fi
+    fi
     \"\$BB\" mount --rbind /dev \"\$ROOTFS/dev\"
     \"\$BB\" mount --bind \"\$BDIR\" \"\$ROOTFS/dev/binderfs\"
     \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/dev/socket\"
@@ -106,12 +125,18 @@ set +e
     \"\$GBB\" mount -t tmpfs -o mode=0755 tmpfs /mnt 2>/dev/null || true
     mkdir -p /mnt/user/0/emulated /mnt/installer/0/emulated /mnt/androidwritable/0/emulated /mnt/pass_through/0/emulated
     \"\$GBB\" mount --make-shared /mnt 2>/dev/null || true
-    mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/system /data/media/0 /data/misc/profiles/cur /data/misc/profiles/ref
+    mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/resource-cache /data/system /data/system_ce/0 /data/system_de/0 /data/misc/installd /data/misc/user/0 /data/misc/profiles/cur/0 /data/misc/profiles/ref /data/misc/prereboot /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 /data/app /data/app-private /data/app-ephemeral /data/app-asec /data/app-lib /data/app-staging /data/incremental /data/rollback /data/rollback-observer /data/media/0 /data/fonts/files /data/misc/apexdata/com.android.art/dalvik-cache /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata/com.android.permission
     \"\$GBB\" mount --bind /data/user/0 /data/data 2>/dev/null || true
     \"\$GBB\" mount -t tmpfs tmpfs /data_mirror 2>/dev/null || true
-    mkdir -p /data_mirror/data_ce/null/0 /data_mirror/data_de/null/0 /data_mirror/cur_profiles /data_mirror/ref_profiles
+    mkdir -p /data_mirror/data_ce/null/0 /data_mirror/data_de/null/0 /data_mirror/misc_ce/null/0 /data_mirror/misc_de/null/0 /data_mirror/misc_ce/0 /data_mirror/misc_de/0 /data_mirror/cur_profiles /data_mirror/ref_profiles
     \"\$GBB\" mount --bind /data/user/0 /data_mirror/data_ce/null/0 2>/dev/null || true
     \"\$GBB\" mount --bind /data/user_de/0 /data_mirror/data_de/null/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/misc_ce/0 /data_mirror/misc_ce/null/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/misc_de/0 /data_mirror/misc_de/null/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/misc_ce/0 /data_mirror/misc_ce/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/misc_de/0 /data_mirror/misc_de/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/misc/profiles/cur /data_mirror/cur_profiles 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/misc/profiles/ref /data_mirror/ref_profiles 2>/dev/null || true
     \"\$GBB\" mount -t tmpfs tmpfs /storage 2>/dev/null || true
     mkdir -p /storage/emulated/0
     \"\$GBB\" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
@@ -124,10 +149,15 @@ set +e
     grep -E '^ro\.build\.(display\.id|version\.release|version\.sdk)=' /system/build.prop | head -n 6
     echo \"ROOT_SYSRQ_MASKED=\$(cat /proc/self/mountinfo | grep -c sysrq-trigger || true)\"
 
-    # 1. Start AOSP 16's own servicemanager on isolated binderfs
-    /system/bin/servicemanager > /data/local/tmp/sm.log 2>&1 &
+    # 1. Start AOSP 16's own servicemanager on isolated binderfs (in u:r:servicemanager:s0 so Watchdog getServiceDebugInfo passes SELinux!)
+    /system/bin/runcon u:r:servicemanager:s0 /system/bin/servicemanager > /data/local/tmp/sm.log 2>&1 &
     SM_PID=\$!
     sleep 1
+    if ! kill -0 \$SM_PID 2>/dev/null; then
+        /system/bin/servicemanager > /data/local/tmp/sm.log 2>&1 &
+        SM_PID=\$!
+        sleep 1
+    fi
     if kill -0 \$SM_PID 2>/dev/null; then
         echo \"AOSP16_SERVICEMANAGER=OK pid=\$SM_PID\"
         timeout 3 /system/bin/service list 2>&1 | head -n 5
@@ -185,8 +215,8 @@ set +e
     chcon -R u:object_r:system_data_file:s0 /data 2>/dev/null || true
     chcon u:object_r:socket_device:s0 /dev/socket 2>/dev/null || true
     chcon u:object_r:binder_device:s0 /dev/binderfs/binder /dev/binderfs/hwbinder /dev/binderfs/vndbinder 2>/dev/null || true
-    chown 1000:1000 /data/system /data/misc 2>/dev/null || true
-    chmod 0775 /data/system /data/misc 2>/dev/null || true
+    chown 1000:1000 /data/system /data/system_ce /data/system_ce/0 /data/system_de /data/system_de/0 /data/misc /data/misc_ce /data/misc_ce/0 /data/misc_de /data/misc_de/0 /data/user /data/user/0 /data/user_de /data/user_de/0 /data/app /data/fonts /data/fonts/files /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata /data/misc_ce/0/apexdata/com.android.permission 2>/dev/null || true
+    chmod 0775 /data/system /data/system_ce /data/system_ce/0 /data/system_de /data/system_de/0 /data/misc /data/misc_ce /data/misc_ce/0 /data/misc_de /data/misc_de/0 /data/user /data/user/0 /data/user_de /data/user_de/0 /data/app /data/fonts /data/fonts/files /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata /data/misc_ce/0/apexdata/com.android.permission 2>/dev/null || true
 
     # Start sandboxed property_service sink + read-only apexservice stub (never touches host!)
     PROP_PID=""
@@ -201,21 +231,34 @@ set +e
         APEX_PID=\$!
         sleep 0.2
     fi
+    HEALTH_PID=""
+    if [ -x /vendor/bin/hw/android.hardware.health-service.example ]; then
+        /vendor/bin/hw/android.hardware.health-service.example > /data/local/tmp/health.log 2>&1 &
+        HEALTH_PID=\$!
+        sleep 0.2
+    fi
     INSTALLD_PID=""
     if [ -x /system/bin/installd ]; then
         /system/bin/installd > /data/local/tmp/installd.log 2>&1 &
         INSTALLD_PID=\$!
         sleep 0.3
     fi
+    IDMAP_PID=""
+    if [ -x /system/bin/idmap2d ]; then
+        /system/bin/idmap2d > /data/local/tmp/idmap2d.log 2>&1 &
+        IDMAP_PID=\$!
+        sleep 0.2
+    fi
 
-    # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 45s for first-boot dex2oat + system_server)
+    # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 75s for systemReady + SystemUI + Launcher3)
     ZYG_PID=""
     if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
-        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 45s) ==='
+        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 75s) ==='
         /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
         ZYG_PID=\$!
         t=0
-        while [ \$t -lt 45 ]; do
+        UI_SEEN=0
+        while [ \$t -lt 75 ]; do
             sleep 3
             t=\$((t + 3))
             if ! kill -0 \$ZYG_PID 2>/dev/null; then
@@ -223,13 +266,30 @@ set +e
                 break
             fi
             SVC_CNT=\$(timeout 2 /system/bin/service list 2>/dev/null | wc -l || echo 0)
-            SS_LINE=\$(ps -o pid,ppid,comm,args -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1\":\"\$3}' | tr '\n' ' ')
+            SS_LINE=\$(ps -o pid,ppid,args -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1\":\"\$3}' | tr '\n' ' ')
             echo \"[\${t}s] services=\$SVC_CNT children=[\$SS_LINE]\"
-            if [ \"\$SVC_CNT\" -ge 20 ]; then
-                echo \"[\${t}s] AOSP 16 system_server registered \$SVC_CNT services!\"
+            if echo \"\$SS_LINE\" | grep -qE 'launcher3'; then
+                UI_SEEN=\$((UI_SEEN + 1))
+                if [ \"\$UI_SEEN\" -ge 2 ]; then
+                    echo \"[\${t}s] AOSP 16 Launcher3 running and rendered!\"
+                    break
+                fi
+            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 60 ]; then
+                echo \"[\${t}s] Triggering AOSP 16 Settings + HOME + dismiss-keyguard...\"
+                /system/bin/wm dismiss-keyguard 2>/dev/null || true
+                /system/bin/am start -n com.android.settings/.Settings 2>/dev/null || true
+                sleep 8
                 break
             fi
         done
+        echo '=== VIRTUAL SCREENCAP PROBE ==='
+        if timeout 15 /system/bin/screencap -p /data/local/tmp/aosp16_virtual.png 2>/data/local/tmp/screencap.err; then
+            ls -lh /data/local/tmp/aosp16_virtual.png
+        else
+            cat /data/local/tmp/screencap.err 2>/dev/null | head -n 5 || true
+        fi
+        echo '=== AOSP 16 LIVE WINDOWS ==='
+        timeout 3 /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp' | head -n 15 || true
         kill -0 \$ZYG_PID 2>/dev/null && echo \"AOSP16_ZYGOTE_ALIVE=1 pid=\$ZYG_PID\" || echo 'AOSP16_ZYGOTE_ALIVE=0'
         echo '=== ISOLATED ZYGOTE LOGCAT (tail 25) ==='
         /system/bin/logcat -d --pid=\$ZYG_PID 2>&1 | tail -n 25 || true
@@ -254,21 +314,27 @@ set +e
     fi
     kill -TERM \$SF_PID 2>/dev/null || true
     [ -n \"\$INSTALLD_PID\" ] && kill -TERM \$INSTALLD_PID 2>/dev/null || true
+    [ -n \"\$IDMAP_PID\" ] && kill -TERM \$IDMAP_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && kill -TERM \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && kill -TERM \$APEX_PID 2>/dev/null || true
+    [ -n \"\$HEALTH_PID\" ] && kill -TERM \$HEALTH_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && kill -TERM \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && kill -TERM \$ALLOC_PID 2>/dev/null || true
     sleep 0.3
     kill -KILL \$SF_PID 2>/dev/null || true
     [ -n \"\$INSTALLD_PID\" ] && kill -KILL \$INSTALLD_PID 2>/dev/null || true
+    [ -n \"\$IDMAP_PID\" ] && kill -KILL \$IDMAP_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && kill -KILL \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && kill -KILL \$APEX_PID 2>/dev/null || true
+    [ -n \"\$HEALTH_PID\" ] && kill -KILL \$HEALTH_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && kill -KILL \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && kill -KILL \$ALLOC_PID 2>/dev/null || true
     wait \$SF_PID 2>/dev/null || true
     [ -n \"\$INSTALLD_PID\" ] && wait \$INSTALLD_PID 2>/dev/null || true
+    [ -n \"\$IDMAP_PID\" ] && wait \$IDMAP_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && wait \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && wait \$APEX_PID 2>/dev/null || true
+    [ -n \"\$HEALTH_PID\" ] && wait \$HEALTH_PID 2>/dev/null || true
     [ -n \"\$HC3_PID\" ] && wait \$HC3_PID 2>/dev/null || true
     [ -n \"\$ALLOC_PID\" ] && wait \$ALLOC_PID 2>/dev/null || true
 
@@ -283,3 +349,4 @@ RC=$?
 set -e
 
 echo "VIRTUAL_TEST_RC=$RC" | tee -a "$LOG"
+/data/adb/ksu/bin/resetprop -n --delete sys.cppreopt 2>/dev/null || true

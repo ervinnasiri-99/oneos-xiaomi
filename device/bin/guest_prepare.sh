@@ -61,7 +61,7 @@ if ! awk -v p="$ROOTFS" '$5 == p' /proc/self/mountinfo | grep -q .; then
 fi
 
 # Extract & mount required AOSP 16 APEX payloads (.apex or compressed .capex)
-for apex_name in com.android.i18n com.android.nfcservices; do
+for apex_name in com.android.i18n com.android.nfcservices com.android.tethering com.android.permission com.android.cellbroadcast com.android.mediaprovider com.android.extservices com.android.wifi com.android.bt; do
     _apex_file="$ROOTFS/system/apex/${apex_name}.apex"
     _capex_file="$ROOTFS/system/apex/${apex_name}.capex"
     _payload="$GAPEX/${apex_name}.payload.img"
