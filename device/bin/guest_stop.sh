@@ -1,0 +1,38 @@
+#!/system/bin/sh
+# Safely stops any guest processes, unmounts all mounts under /data/adb/oneos-mi,
+# and detaches all loop devices recorded in /data/adb/oneos-mi/run/guest.loops.
+
+set -eu
+
+BASE="/data/adb/oneos-mi"
+BB="/data/adb/ksu/bin/busybox"
+
+# 1. Stop tracked guest PIDs if any
+if [ -f "$BASE/run/guest.pid" ]; then
+    GPID=$(cat "$BASE/run/guest.pid" 2>/dev/null || true)
+    if [ -n "$GPID" ] && kill -0 "$GPID" 2>/dev/null; then
+        kill -TERM "$GPID" 2>/dev/null || true
+        sleep 1
+        kill -KILL "$GPID" 2>/dev/null || true
+    fi
+    rm -f "$BASE/run/guest.pid"
+fi
+
+# 2. Unmount deepest-first every mount point strictly under /data/adb/oneos-mi
+MOUNTS=$(awk -v p="$BASE" '$5 == p || index($5, p "/") == 1 {print $5}' /proc/self/mountinfo | "$BB" sort -r)
+for m in $MOUNTS; do
+    "$BB" umount "$m" 2>/dev/null || "$BB" umount -l "$m" 2>/dev/null || true
+done
+
+# 3. Detach tracked loop devices (both legacy guest.loop and guest.loops)
+for lf in "$BASE/run/guest.loop" "$BASE/run/guest.loops"; do
+    if [ -f "$lf" ]; then
+        while read -r loopdev; do
+            [ -n "$loopdev" ] && "$BB" losetup -d "$loopdev" 2>/dev/null || true
+        done < "$lf"
+        rm -f "$lf"
+    fi
+done
+
+LEFT=$(awk -v p="$BASE" '$5 == p || index($5, p "/") == 1 {print $5}' /proc/self/mountinfo | wc -l)
+echo "GUEST STOP COMPLETE: remaining_mounts=$LEFT"
