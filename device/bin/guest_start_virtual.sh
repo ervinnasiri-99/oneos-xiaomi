@@ -149,6 +149,11 @@ set +e
     grep -E '^ro\.build\.(display\.id|version\.release|version\.sdk)=' /system/build.prop | head -n 6
     echo \"ROOT_SYSRQ_MASKED=\$(cat /proc/self/mountinfo | grep -c sysrq-trigger || true)\"
 
+    # Label isolated binderfs nodes BEFORE launching servicemanager / HALs under SELinux Enforcing
+    chcon u:object_r:binder_device:s0 /dev/binderfs/binder 2>/dev/null || true
+    chcon u:object_r:hwbinder_device:s0 /dev/binderfs/hwbinder 2>/dev/null || true
+    chcon u:object_r:vndbinder_device:s0 /dev/binderfs/vndbinder 2>/dev/null || true
+
     # 1. Start AOSP 16's own servicemanager on isolated binderfs (in u:r:servicemanager:s0 so Watchdog getServiceDebugInfo passes SELinux!)
     /system/bin/runcon u:r:servicemanager:s0 /system/bin/servicemanager > /data/local/tmp/sm.log 2>&1 &
     SM_PID=\$!
@@ -185,11 +190,22 @@ set +e
         timeout 5 /apex/com.android.art/bin/dalvikvm64 -showversion 2>&1 | head -n 4 || true
     fi
 
-    # 4. Safe isolated Graphics Allocator-V2 (DMA-BUF only, zero display touch) + Headless Composer3 + SurfaceFlinger
+    # 4. Safe isolated Graphics Allocator-V2 (DMA-BUF only, zero display touch) in native SELinux domain + Headless Composer3 + SurfaceFlinger
     ALLOC_PID=""
-    if [ -x /vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek ]; then
-        /vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek > /data/local/tmp/alloc.log 2>&1 &
+    ALLOC_BIN=""
+    if [ -x /vendor/bin/hw/mt6789/android.hardware.graphics.allocator-V2-service-mediatek.mt6789 ]; then
+        ALLOC_BIN=/vendor/bin/hw/mt6789/android.hardware.graphics.allocator-V2-service-mediatek.mt6789
+    elif [ -x /vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek ]; then
+        ALLOC_BIN=/vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek
+    fi
+    if [ -n \"\$ALLOC_BIN\" ]; then
+        /system/bin/runcon u:r:hal_graphics_allocator_default:s0 \"\$ALLOC_BIN\" </dev/null >/dev/null 2>&1 &
         ALLOC_PID=\$!
+        sleep 0.5
+        if ! kill -0 \$ALLOC_PID 2>/dev/null; then
+            \"\$ALLOC_BIN\" > /data/local/tmp/alloc.log 2>&1 &
+            ALLOC_PID=\$!
+        fi
     fi
     HC3_PID=""
     if [ -x /data/oneos_bin/oneos-headless-composer3 ]; then
@@ -198,7 +214,12 @@ set +e
         HC3_PID=\$!
         sleep 1
         kill -0 \$HC3_PID 2>/dev/null && echo \"AOSP16_HC3_ALIVE=1 pid=\$HC3_PID\" || echo 'AOSP16_HC3_ALIVE=0'
-        [ -n \"\$ALLOC_PID\" ] && kill -0 \$ALLOC_PID 2>/dev/null && echo \"AOSP16_ALLOC_ALIVE=1 pid=\$ALLOC_PID\" || echo 'AOSP16_ALLOC_ALIVE=0'
+        if [ -n \"\$ALLOC_PID\" ] && kill -0 \$ALLOC_PID 2>/dev/null; then
+            ALLOC_CTX=\$(cat \"/proc/\$ALLOC_PID/attr/current\" 2>/dev/null | tr -d '\0' || echo unknown)
+            echo \"AOSP16_ALLOC_ALIVE=1 pid=\$ALLOC_PID ctx=\$ALLOC_CTX\"
+        else
+            echo 'AOSP16_ALLOC_ALIVE=0'
+        fi
     fi
 
     echo '=== AOSP 16 ISOLATED SURFACEFLINGER ==='
@@ -214,7 +235,6 @@ set +e
     # Label isolated guest /data and /dev/socket for SELinux Enforcing (host untouched!)
     chcon -R u:object_r:system_data_file:s0 /data 2>/dev/null || true
     chcon u:object_r:socket_device:s0 /dev/socket 2>/dev/null || true
-    chcon u:object_r:binder_device:s0 /dev/binderfs/binder /dev/binderfs/hwbinder /dev/binderfs/vndbinder 2>/dev/null || true
     chown 1000:1000 /data/system /data/system_ce /data/system_ce/0 /data/system_de /data/system_de/0 /data/misc /data/misc_ce /data/misc_ce/0 /data/misc_de /data/misc_de/0 /data/user /data/user/0 /data/user_de /data/user_de/0 /data/app /data/fonts /data/fonts/files /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata /data/misc_ce/0/apexdata/com.android.permission 2>/dev/null || true
     chmod 0775 /data/system /data/system_ce /data/system_ce/0 /data/system_de /data/system_de/0 /data/misc /data/misc_ce /data/misc_ce/0 /data/misc_de /data/misc_de/0 /data/user /data/user/0 /data/user_de /data/user_de/0 /data/app /data/fonts /data/fonts/files /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata /data/misc_ce/0/apexdata/com.android.permission 2>/dev/null || true
 
@@ -253,12 +273,12 @@ set +e
     # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 75s for systemReady + SystemUI + Launcher3)
     ZYG_PID=""
     if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
-        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 75s) ==='
+        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 90s) ==='
         /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
         ZYG_PID=\$!
         t=0
         UI_SEEN=0
-        while [ \$t -lt 75 ]; do
+        while [ \$t -lt 90 ]; do
             sleep 3
             t=\$((t + 3))
             if ! kill -0 \$ZYG_PID 2>/dev/null; then
@@ -271,22 +291,60 @@ set +e
             if echo \"\$SS_LINE\" | grep -qE 'launcher3'; then
                 UI_SEEN=\$((UI_SEEN + 1))
                 if [ \"\$UI_SEEN\" -ge 2 ]; then
-                    echo \"[\${t}s] AOSP 16 Launcher3 running and rendered!\"
+                    echo \"[\${t}s] AOSP 16 Launcher3 running — starting Settings (-W) and waking SystemUI...\"
+                    timeout 25 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
+                    sleep 4
+                    /system/bin/locksettings set-disabled true 2>/dev/null || true
+                    /system/bin/input keyevent 223 2>/dev/null || true
+                    sleep 1
+                    /system/bin/input keyevent 224 2>/dev/null || true
+                    sleep 2
+                    /system/bin/wm dismiss-keyguard 2>/dev/null || true
+                    /system/bin/input keyevent 82 2>/dev/null || true
+                    /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
+                    timeout 15 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
+                    sleep 5
                     break
                 fi
             elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 60 ]; then
-                echo \"[\${t}s] Triggering AOSP 16 Settings + HOME + dismiss-keyguard...\"
+                echo \"[\${t}s] Triggering AOSP 16 Settings (-W) + SystemUI wake/dismiss cycle...\"
+                timeout 25 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
+                sleep 4
+                /system/bin/locksettings set-disabled true 2>/dev/null || true
+                /system/bin/input keyevent 223 2>/dev/null || true
+                sleep 1
+                /system/bin/input keyevent 224 2>/dev/null || true
+                sleep 2
                 /system/bin/wm dismiss-keyguard 2>/dev/null || true
-                /system/bin/am start -n com.android.settings/.Settings 2>/dev/null || true
-                sleep 8
+                /system/bin/input keyevent 82 2>/dev/null || true
+                /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
+                timeout 15 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
+                sleep 5
                 break
             fi
         done
-        echo '=== VIRTUAL SCREENCAP PROBE ==='
+        echo '=== AOSP 16 SF DUMP + VIRTUAL SCREENCAP PROBE ==='
+        timeout 4 /system/bin/dumpsys SurfaceFlinger > /data/local/tmp/sf_dump.txt 2>/dev/null || true
         if timeout 15 /system/bin/screencap -p /data/local/tmp/aosp16_virtual.png 2>/data/local/tmp/screencap.err; then
             ls -lh /data/local/tmp/aosp16_virtual.png
         else
             cat /data/local/tmp/screencap.err 2>/dev/null | head -n 5 || true
+        fi
+        PNG_BYTES=\$(wc -c < /data/local/tmp/aosp16_virtual.png 2>/dev/null || echo 0)
+        echo \"VIRTUAL_PNG_BYTES=\$PNG_BYTES\"
+        if [ \"\$PNG_BYTES\" -le 20000 ]; then
+            echo '=== FALLBACK: FORCE-STOP SYSTEMUI SCRIM + RECAPTURE ==='
+            /system/bin/am force-stop com.android.systemui 2>/dev/null || true
+            pkill -f com.android.systemui 2>/dev/null || true
+            /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
+            timeout 15 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
+            sleep 4
+            timeout 4 /system/bin/dumpsys SurfaceFlinger > /data/local/tmp/sf_dump_nosysui.txt 2>/dev/null || true
+            if timeout 15 /system/bin/screencap -p /data/local/tmp/aosp16_virtual.png 2>/data/local/tmp/screencap.err; then
+                ls -lh /data/local/tmp/aosp16_virtual.png
+            fi
+            PNG_BYTES2=\$(wc -c < /data/local/tmp/aosp16_virtual.png 2>/dev/null || echo 0)
+            echo \"VIRTUAL_PNG_BYTES_AFTER_FALLBACK=\$PNG_BYTES2\"
         fi
         echo '=== AOSP 16 LIVE WINDOWS ==='
         timeout 3 /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp' | head -n 15 || true
