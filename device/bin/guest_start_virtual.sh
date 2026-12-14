@@ -25,6 +25,10 @@ chmod 0666 "$BDIR/binder" "$BDIR/hwbinder" "$BDIR/vndbinder" 2>/dev/null || true
 mkdir -p "$GDATA/oneos_bin" "$GDATA/system/environ" "$GDATA/local/tmp" "$BASE/logs"
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
+if [ -x "$BASE/bin/oneos-headless-composer3" ]; then
+    cp -f "$BASE/bin/oneos-headless-composer3" "$GDATA/oneos_bin/oneos-headless-composer3"
+    chmod 0755 "$GDATA/oneos_bin/oneos-headless-composer3"
+fi
 
 echo "[$(date '+%F %T')] Phase 1 isolated AOSP 16 pivot_root test: guest=$GUEST" > "$LOG"
 
@@ -110,22 +114,47 @@ set +e
         timeout 5 /apex/com.android.art/bin/dalvikvm64 -showversion 2>&1 | head -n 4 || true
     fi
 
-    # 4. Safe isolated SurfaceFlinger probe (cannot reach host hwcomposer because binderfs is isolated!)
-    echo '=== AOSP 16 ISOLATED SURFACEFLINGER PROBE (3s) ==='
+    # 4. Safe isolated Graphics Allocator-V2 (DMA-BUF only, zero display touch) + Headless Composer3 + SurfaceFlinger
+    ALLOC_PID=""
+    if [ -x /vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek ]; then
+        /vendor/bin/hw/android.hardware.graphics.allocator-V2-service-mediatek > /data/local/tmp/alloc.log 2>&1 &
+        ALLOC_PID=\$!
+    fi
+    HC3_PID=""
+    if [ -x /data/oneos_bin/oneos-headless-composer3 ]; then
+        echo '=== AOSP 16 HEADLESS COMPOSER3 + ALLOCATOR ==='
+        /data/oneos_bin/oneos-headless-composer3 > /data/local/tmp/hc3.log 2>&1 &
+        HC3_PID=\$!
+        sleep 1
+        kill -0 \$HC3_PID 2>/dev/null && echo \"AOSP16_HC3_ALIVE=1 pid=\$HC3_PID\" || echo 'AOSP16_HC3_ALIVE=0'
+        [ -n \"\$ALLOC_PID\" ] && kill -0 \$ALLOC_PID 2>/dev/null && echo \"AOSP16_ALLOC_ALIVE=1 pid=\$ALLOC_PID\" || echo 'AOSP16_ALLOC_ALIVE=0'
+    fi
+
+    echo '=== AOSP 16 ISOLATED SURFACEFLINGER (4s) ==='
     /system/bin/surfaceflinger > /data/local/tmp/sf.log 2>&1 &
     SF_PID=\$!
-    sleep 3
+    sleep 4
     if kill -0 \$SF_PID 2>/dev/null; then
         echo \"AOSP16_SF_ALIVE=1 pid=\$SF_PID\"
     else
         echo 'AOSP16_SF_ALIVE=0'
     fi
-    timeout 3 /system/bin/service list 2>&1 | head -n 10 || true
-    head -n 20 /data/local/tmp/sf.log 2>/dev/null || true
+    echo '=== ISOLATED SERVICE LIST ==='
+    timeout 3 /system/bin/service list 2>&1 | head -n 20 || true
+    echo '=== ISOLATED SF DISPLAYS ==='
+    timeout 3 /system/bin/dumpsys SurfaceFlinger --display-id 2>&1 | head -n 10 || true
+    echo '=== HC3 LOG ==='
+    head -n 20 /data/local/tmp/hc3.log 2>/dev/null || true
     kill -TERM \$SF_PID 2>/dev/null || true
+    [ -n \"\$HC3_PID\" ] && kill -TERM \$HC3_PID 2>/dev/null || true
+    [ -n \"\$ALLOC_PID\" ] && kill -TERM \$ALLOC_PID 2>/dev/null || true
     sleep 0.3
     kill -KILL \$SF_PID 2>/dev/null || true
+    [ -n \"\$HC3_PID\" ] && kill -KILL \$HC3_PID 2>/dev/null || true
+    [ -n \"\$ALLOC_PID\" ] && kill -KILL \$ALLOC_PID 2>/dev/null || true
     wait \$SF_PID 2>/dev/null || true
+    [ -n \"\$HC3_PID\" ] && wait \$HC3_PID 2>/dev/null || true
+    [ -n \"\$ALLOC_PID\" ] && wait \$ALLOC_PID 2>/dev/null || true
 
     # Cleanly terminate guest servicemanager before exiting private namespace
     kill -TERM \$SM_PID 2>/dev/null || true
