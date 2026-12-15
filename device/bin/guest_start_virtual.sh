@@ -326,33 +326,37 @@ set +e
             SVC_CNT=\$(timeout 2 /system/bin/service list 2>/dev/null | wc -l || echo 0)
             SS_LINE=\$(ps -o pid,ppid,args -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1\":\"\$3}' | tr '\n' ' ')
             echo \"[\${t}s] services=\$SVC_CNT children=[\$SS_LINE]\"
-            if echo \"\$SS_LINE\" | grep -qE 'launcher3'; then
+            UNLOCKED=0
+            if [ \"\$t\" -ge 54 ] && timeout 2 /system/bin/dumpsys user 2>/dev/null | grep -q 'RUNNING_UNLOCKED'; then
+                UNLOCKED=1
+            fi
+            if [ \"\$UNLOCKED\" = \"1\" ] || echo \"\$SS_LINE\" | grep -qE 'launcher3'; then
                 UI_SEEN=\$((UI_SEEN + 1))
-                if [ \"\$UI_SEEN\" -ge 2 ]; then
-                    echo \"[\${t}s] AOSP 16 Launcher3 running — provisioning, unlocking & bringing HOME to front...\"
-                    /system/bin/settings put global device_provisioned 1 2>/dev/null || true
-                    /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
-                    /system/bin/settings put system screen_off_timeout 600000 2>/dev/null || true
-                    /system/bin/svc power stayon true 2>/dev/null || true
-                    /system/bin/locksettings set-disabled true 2>/dev/null || true
-                    /system/bin/input keyevent 224 2>/dev/null || true
-                    /system/bin/wm dismiss-keyguard 2>/dev/null || true
-                    /system/bin/input keyevent 82 2>/dev/null || true
-                    /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
-                    timeout 15 /system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
-                    /system/bin/input keyevent 224 2>/dev/null || true
-                    sleep 3
+                if [ \"\$UI_SEEN\" -ge 2 ] || [ \"\$UNLOCKED\" = \"1\" ]; then
+                    echo \"[\${t}s] AOSP 16 User 0 UNLOCKED / Launcher3 ready — bringing QuickstepLauncher HOME to front...\"
+                    timeout 3 /system/bin/settings put global device_provisioned 1 2>/dev/null || true
+                    timeout 3 /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
+                    timeout 3 /system/bin/settings put system screen_off_timeout 600000 2>/dev/null || true
+                    timeout 3 /system/bin/svc power stayon true 2>/dev/null || true
+                    timeout 3 /system/bin/locksettings set-disabled true 2>/dev/null || true
+                    timeout 3 /system/bin/input keyevent 224 2>/dev/null || true
+                    timeout 3 /system/bin/wm dismiss-keyguard 2>/dev/null || true
+                    timeout 8 /system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
+                    timeout 3 /system/bin/input keyevent 224 2>/dev/null || true
+                    sleep 2
                     break
                 fi
-            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 96 ]; then
+            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 90 ]; then
                 echo \"[\${t}s] Fallback trigger: launching HOME...\"
-                /system/bin/settings put global device_provisioned 1 2>/dev/null || true
-                /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
-                /system/bin/locksettings set-disabled true 2>/dev/null || true
-                /system/bin/input keyevent 224 2>/dev/null || true
-                /system/bin/wm dismiss-keyguard 2>/dev/null || true
-                timeout 15 /system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
-                sleep 5
+                timeout 3 /system/bin/settings put global device_provisioned 1 2>/dev/null || true
+                timeout 3 /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
+                timeout 3 /system/bin/svc power stayon true 2>/dev/null || true
+                timeout 3 /system/bin/locksettings set-disabled true 2>/dev/null || true
+                timeout 3 /system/bin/input keyevent 224 2>/dev/null || true
+                timeout 3 /system/bin/wm dismiss-keyguard 2>/dev/null || true
+                timeout 8 /system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
+                timeout 3 /system/bin/input keyevent 224 2>/dev/null || true
+                sleep 2
                 break
             fi
         done

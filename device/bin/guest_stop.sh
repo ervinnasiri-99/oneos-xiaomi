@@ -25,6 +25,15 @@ fi
 sleep 0.2
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
+# Clean any orphaned guest container helpers (strictly inside guest root/cgroup, never host PIDs!)
+pkill -KILL -f '/data/oneos_bin/' 2>/dev/null || true
+HOST_SF_PID=$(awk '$1=="Name:" && $2=="surfaceflinger"{p=1} $1=="Pid:" && p{print $2; exit}' /proc/[0-9]*/status 2>/dev/null || true)
+for p in $(pidof surfaceflinger 2>/dev/null || true); do
+    ROOT_LINK=$(readlink "/proc/$p/root" 2>/dev/null || true)
+    if [ "$p" != "$HOST_SF_PID" ] && [ "$ROOT_LINK" != "/" ] && [ -n "$ROOT_LINK" ]; then
+        kill -KILL "$p" 2>/dev/null || true
+    fi
+done
 rm -f "$BASE/run/watchdog.confirm" 2>/dev/null || true
 
 # 2. Unmount deepest-first every mount point strictly under /data/adb/oneos-mi
