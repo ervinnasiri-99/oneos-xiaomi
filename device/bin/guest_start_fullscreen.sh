@@ -150,4 +150,12 @@ TR_PID=$!
 
 echo "ERVINOS_FULLSCREEN_ACTIVE=1 guest=$GUEST hz=${REFRESH_HZ} standby=${STANDBY} warm_resume=${WARM_RESUME} timeout=${TIMEOUT}s" | tee -a "$LOG"
 
+# Capture one host-side physical display screenshot after 5s for ground-truth visual verification
+(
+    sleep 5
+    if kill -0 "$PR_PID" 2>/dev/null; then
+        /system/bin/screencap -p "$BASE/logs/host_live_capture.png" 2>/dev/null || true
+    fi
+) &
+
 wait "$WD_PID" 2>/dev/null || true

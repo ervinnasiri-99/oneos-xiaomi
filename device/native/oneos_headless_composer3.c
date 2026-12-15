@@ -556,22 +556,19 @@ static binder_status_t client_onTransact(
                 }
             }
 
-            if (do_accept) {
-                for (int i = 0; i < MAX_LAYERS; i++) {
-                    if (g_layers[i].active) g_layers[i].client_accepted = true;
-                }
-            }
-
-            /* Collect active layers not yet forced to Composition::CLIENT */
-            int64_t need_client[MAX_LAYERS];
-            int n_need_client = 0;
+            (void)do_accept;
+            /* ALWAYS request GPU Client Composition for ALL active layers on validate/presentOrValidate
+             * so SurfaceFlinger composites every layer (wallpaper, Launcher3, apps, dialogs, bars)
+             * into clientTarget on every frame with Mali-G57 GPU! */
+            int64_t all_layers[MAX_LAYERS];
+            int n_all_layers = 0;
             for (int i = 0; i < MAX_LAYERS; i++) {
-                if (g_layers[i].active && !g_layers[i].client_accepted) {
-                    need_client[n_need_client++] = g_layers[i].id;
+                if (g_layers[i].active) {
+                    all_layers[n_all_layers++] = g_layers[i].id;
                 }
             }
 
-            bool send_changed = (do_validate || do_pov) && (n_need_client > 0);
+            bool send_changed = (do_validate || do_pov) && (n_all_layers > 0);
             bool pov_validated = do_pov && (send_changed || !got_target);
             bool do_actual_present = do_present || (do_pov && !pov_validated);
 
@@ -589,7 +586,7 @@ static binder_status_t client_onTransact(
             int32_t res_count = (send_changed ? 1 : 0) + (do_pov ? 1 : 0);
             AParcel_writeInt32(out, res_count);
             if (send_changed) {
-                write_changed_composition_types(out, target_disp, need_client, n_need_client);
+                write_changed_composition_types(out, target_disp, all_layers, n_all_layers);
             }
             if (do_pov) {
                 write_present_or_validate(out, target_disp, pov_validated ? 0 /* Validated */ : 1 /* Presented */);

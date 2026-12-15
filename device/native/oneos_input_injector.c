@@ -126,13 +126,18 @@ static bool inject_motion_packet(AIBinder *input_svc, const OneosTouchPacket *pk
 
     binder_status_t st = AIBinder_transact(input_svc, TX_INJECT_INPUT_EVENT, &in, &out, 0);
     bool ok = false;
+    int32_t ex = -1;
     if (st == STATUS_OK && out) {
-        int32_t ex = -1;
         bool ret = false;
         if (AParcel_readInt32(out, &ex) == STATUS_OK && ex == 0) {
             (void)AParcel_readBool(out, &ret);
             ok = ret;
         }
+    }
+    if (*seq_id <= 108 || !ok) {
+        fprintf(stderr, "[oneos-input] seq=%d act=%d cnt=%d (%.0f,%.0f) st=%d ex=%d ok=%d\n",
+                *seq_id, pkt->action, pkt->count, pkt->xs[0], pkt->ys[0], (int)st, ex, (int)ok);
+        fflush(stderr);
     }
     if (out) AParcel_delete(out);
     return ok;

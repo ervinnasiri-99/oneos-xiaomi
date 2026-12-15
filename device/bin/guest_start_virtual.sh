@@ -308,6 +308,9 @@ set +e
         sleep 0.2
     fi
 
+    # Clear stale PackageWatchdog/RescueParty counters inside isolated guest /data so RescueParty never fires WARM_REBOOT
+    rm -f /data/system/package-watchdog.xml /data/system/rescue* 2>/dev/null || true
+
     # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 110s for BOOT_COMPLETED + Launcher3)
     ZYG_PID=""
     if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
