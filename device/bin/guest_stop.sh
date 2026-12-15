@@ -7,16 +7,25 @@ set -eu
 BASE="/data/adb/oneos-mi"
 BB="/data/adb/ksu/bin/busybox"
 
+# 0. Immediately release physical screen & touch FIRST (< 16 ms return to HyperOS 3)
+pkill -TERM -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
+pkill -TERM -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
+touch "$BASE/run/ipc/guest.stop" 2>/dev/null || true
+
 # 1. Stop tracked guest PIDs if any
 if [ -f "$BASE/run/guest.pid" ]; then
     GPID=$(cat "$BASE/run/guest.pid" 2>/dev/null || true)
     if [ -n "$GPID" ] && kill -0 "$GPID" 2>/dev/null; then
-        kill -TERM "$GPID" 2>/dev/null || true
+        kill -TERM -"$GPID" 2>/dev/null || kill -TERM "$GPID" 2>/dev/null || true
         sleep 1
-        kill -KILL "$GPID" 2>/dev/null || true
+        kill -KILL -"$GPID" 2>/dev/null || kill -KILL "$GPID" 2>/dev/null || true
     fi
     rm -f "$BASE/run/guest.pid"
 fi
+sleep 0.2
+pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
+pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
+rm -f "$BASE/run/watchdog.confirm" 2>/dev/null || true
 
 # 2. Unmount deepest-first every mount point strictly under /data/adb/oneos-mi
 MOUNTS=$(awk -v p="$BASE" '$5 == p || index($5, p "/") == 1 {print $5}' /proc/self/mountinfo | "$BB" sort -r)

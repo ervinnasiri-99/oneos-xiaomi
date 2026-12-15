@@ -72,6 +72,7 @@ int main(int argc, char **argv) {
 
     signal(SIGTERM, handle_sig);
     signal(SIGINT, handle_sig);
+    signal(SIGPIPE, SIG_IGN);
 
     int tfd = -1;
     char tpath[64] = "";
@@ -113,19 +114,20 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    int out_fd = STDOUT_FILENO;
+    if (out_path && out_path[0]) {
+        int fd = open(out_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) out_fd = fd;
+    }
+
     if (ioctl(tfd, EVIOCGRAB, 1) < 0) {
         fprintf(stderr, "TOUCH_ROUTER_ERR=grab_failed errno=%d\n", errno);
+        if (out_fd != STDOUT_FILENO) close(out_fd);
         close(tfd);
         return 2;
     }
     printf("TOUCH_GRABBED=1\n");
     fflush(stdout);
-
-    FILE *out = stdout;
-    if (out_path && out_path[0]) {
-        out = fopen(out_path, "w");
-        if (!out) out = stdout;
-    }
 
     bool touching = false;
     int cur_x = 0, cur_y = 0;
@@ -159,13 +161,17 @@ int main(int argc, char **argv) {
                             if (dur > 2000) dur = 2000;
                             int dx = cur_x - down_x;
                             int dy = cur_y - down_y;
+                            char line[128];
+                            int n = 0;
                             if (dx * dx + dy * dy <= 900) {
-                                fprintf(out, "TAP %d %d\n", cur_x, cur_y);
+                                n = snprintf(line, sizeof(line), "TAP %d %d\n", cur_x, cur_y);
                             } else {
-                                fprintf(out, "SWIPE %d %d %d %d %llu\n",
-                                        down_x, down_y, cur_x, cur_y, (unsigned long long)dur);
+                                n = snprintf(line, sizeof(line), "SWIPE %d %d %d %d %llu\n",
+                                             down_x, down_y, cur_x, cur_y, (unsigned long long)dur);
                             }
-                            fflush(out);
+                            if (n > 0) {
+                                (void)write(out_fd, line, (size_t)n);
+                            }
                         }
                         touching = false;
                         down_recorded = false;
@@ -184,7 +190,7 @@ int main(int argc, char **argv) {
 
     (void)ioctl(tfd, EVIOCGRAB, 0);
     close(tfd);
-    if (out != stdout) fclose(out);
+    if (out_fd != STDOUT_FILENO) close(out_fd);
     printf("TOUCH_RELEASED=1\n");
     fflush(stdout);
     return 0;

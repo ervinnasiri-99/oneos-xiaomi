@@ -51,7 +51,12 @@ enum Commands {
         /// Auto-return watchdog timeout in seconds
         #[arg(long, default_value_t = 60)]
         timeout: u32,
+        /// Verify fullscreen components without taking over screen or grabbing touch
+        #[arg(long)]
+        dry_run: bool,
     },
+    /// Confirm active fullscreen session (disarms 60s auto-return; Vol+&Vol- 3s stays active)
+    Confirm,
     /// Safely stop active guest container and release mounts/loops
     Stop,
     /// Pull redacted guest runtime logs, recent logcat, and dmesg to host
@@ -93,8 +98,12 @@ fn main() -> Result<()> {
             guest,
             mode,
             timeout,
+            dry_run,
         } => {
-            runtime::start_guest(&adb, &guest, &mode, timeout)?;
+            runtime::start_guest(&adb, &guest, &mode, timeout, dry_run)?;
+        }
+        Commands::Confirm => {
+            runtime::confirm_session(&adb)?;
         }
         Commands::Stop => {
             runtime::stop_guest(&adb)?;

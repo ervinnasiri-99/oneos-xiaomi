@@ -14,12 +14,14 @@
 #include <android/binder_status.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 typedef binder_status_t (*fn_add_service)(AIBinder *binder, const char *instance);
 typedef void (*fn_start_pool)(void);
@@ -133,6 +135,17 @@ static binder_status_t stub_onTransact(
     return STATUS_OK;
 }
 
+static binder_status_t vold_onTransact(
+    AIBinder *binder, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+    (void)binder;
+    (void)in;
+    int32_t method = (int32_t)(code - FIRST_CALL_TRANSACTION + 1);
+    fprintf(stderr, "[oneos-vold] method=%d\n", method);
+    fflush(stderr);
+    return stub_onTransact(binder, code, in, out);
+}
+
 static AIBinder *g_ks_seclevel = NULL;
 static AIBinder *g_ks_op = NULL;
 
@@ -160,17 +173,175 @@ static void write_auth_i32(AParcel *out, int32_t tag, int32_t union_tag, int32_t
     AParcel_setDataPosition(out, a_end);
 }
 
-static void write_key_metadata(AParcel *out) {
+/* Dynamic BoringSSL libcrypto.so symbols for real isolated AES-GCM KeyStore2 */
+typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
+typedef struct evp_cipher_st EVP_CIPHER;
+typedef EVP_CIPHER_CTX *(*fn_evp_ctx_new)(void);
+typedef void (*fn_evp_ctx_free)(EVP_CIPHER_CTX *);
+typedef const EVP_CIPHER *(*fn_evp_aes_gcm)(void);
+typedef int (*fn_evp_init)(EVP_CIPHER_CTX *, const EVP_CIPHER *, void *, const unsigned char *, const unsigned char *);
+typedef int (*fn_evp_update)(EVP_CIPHER_CTX *, unsigned char *, int *, const unsigned char *, int);
+typedef int (*fn_evp_final)(EVP_CIPHER_CTX *, unsigned char *, int *);
+typedef int (*fn_evp_ctrl)(EVP_CIPHER_CTX *, int, int, void *);
+
+static fn_evp_ctx_new  p_evp_ctx_new  = NULL;
+static fn_evp_ctx_free p_evp_ctx_free = NULL;
+static fn_evp_aes_gcm  p_evp_aes_256  = NULL;
+static fn_evp_aes_gcm  p_evp_aes_128  = NULL;
+static fn_evp_init     p_evp_enc_init = NULL;
+static fn_evp_update   p_evp_enc_upd  = NULL;
+static fn_evp_final    p_evp_enc_fin  = NULL;
+static fn_evp_init     p_evp_dec_init = NULL;
+static fn_evp_update   p_evp_dec_upd  = NULL;
+static fn_evp_final    p_evp_dec_fin  = NULL;
+static fn_evp_ctrl     p_evp_ctrl     = NULL;
+
+static void init_libcrypto(void) {
+    void *c = dlopen("libcrypto.so", RTLD_NOW);
+    if (!c) return;
+    p_evp_ctx_new  = (fn_evp_ctx_new)dlsym(c, "EVP_CIPHER_CTX_new");
+    p_evp_ctx_free = (fn_evp_ctx_free)dlsym(c, "EVP_CIPHER_CTX_free");
+    p_evp_aes_256  = (fn_evp_aes_gcm)dlsym(c, "EVP_aes_256_gcm");
+    p_evp_aes_128  = (fn_evp_aes_gcm)dlsym(c, "EVP_aes_128_gcm");
+    p_evp_enc_init = (fn_evp_init)dlsym(c, "EVP_EncryptInit_ex");
+    p_evp_enc_upd  = (fn_evp_update)dlsym(c, "EVP_EncryptUpdate");
+    p_evp_enc_fin  = (fn_evp_final)dlsym(c, "EVP_EncryptFinal_ex");
+    p_evp_dec_init = (fn_evp_init)dlsym(c, "EVP_DecryptInit_ex");
+    p_evp_dec_upd  = (fn_evp_update)dlsym(c, "EVP_DecryptUpdate");
+    p_evp_dec_fin  = (fn_evp_final)dlsym(c, "EVP_DecryptFinal_ex");
+    p_evp_ctrl     = (fn_evp_ctrl)dlsym(c, "EVP_CIPHER_CTX_ctrl");
+    fprintf(stderr, "[oneos-ks] libcrypto=%s\n", (p_evp_ctx_new && p_evp_aes_256 && p_evp_dec_fin) ? "OK" : "MISSING");
+    fflush(stderr);
+}
+
+typedef struct {
+    int32_t domain;
+    int64_t nspace;
+    char alias[160];
+} KeyDesc;
+
+typedef struct {
+    char *buf;
+    int32_t len;
+} StrBuf;
+
+static int64_t alias_key_id(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; s && s[i]; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    h &= 0x7fffffffffffffffULL;
+    return (h == 0) ? 1LL : (int64_t)h;
+}
+
+static bool str_alloc(void *data, int32_t len, char **out_buf) {
+    StrBuf *sb = (StrBuf *)data;
+    if (len < 0) {
+        sb->buf = NULL;
+        sb->len = -1;
+        if (out_buf) *out_buf = NULL;
+        return true;
+    }
+    sb->buf = (char *)malloc((size_t)(len > 0 ? len : 1));
+    sb->len = len;
+    if (out_buf) *out_buf = sb->buf;
+    return sb->buf != NULL;
+}
+
+static bool read_key_desc(const AParcel *in, KeyDesc *kd) {
+    memset(kd, 0, sizeof(*kd));
+    kd->nspace = -1;
+    int32_t present = 0;
+    if (AParcel_readInt32(in, &present) != STATUS_OK) return false;
+    if (present == 0) return true;
+    int32_t start = AParcel_getDataPosition(in);
+    int32_t size = 0;
+    if (AParcel_readInt32(in, &size) != STATUS_OK || size < 4) return false;
+    (void)AParcel_readInt32(in, &kd->domain);
+    (void)AParcel_readInt64(in, &kd->nspace);
+    StrBuf sb = { NULL, -1 };
+    if (AParcel_readString(in, &sb, str_alloc) == STATUS_OK && sb.buf && sb.len > 0) {
+        strncpy(kd->alias, sb.buf, sizeof(kd->alias) - 1);
+        kd->alias[sizeof(kd->alias) - 1] = '\0';
+    }
+    free(sb.buf);
+    AParcel_setDataPosition(in, start + size);
+    return true;
+}
+
+static void ks_key_path(const KeyDesc *kd, char *out, size_t out_sz) {
+    mkdir("/data/system/oneos_ks", 0700);
+    char safe[160];
+    size_t j = 0;
+    const char *src = kd->alias[0] ? kd->alias : NULL;
+    if (src) {
+        for (size_t i = 0; src[i] && j + 1 < sizeof(safe); i++) {
+            char c = src[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+                safe[j++] = c;
+            } else {
+                safe[j++] = '_';
+            }
+        }
+        safe[j] = '\0';
+    } else {
+        snprintf(safe, sizeof(safe), "id_%lld", (long long)kd->nspace);
+    }
+    snprintf(out, out_sz, "/data/system/oneos_ks/%s.key", safe);
+}
+
+static void write_key_file(const char *path, const uint8_t *key, int32_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        (void)write(fd, key, (size_t)len);
+        close(fd);
+    }
+}
+
+static void save_ks_key(const KeyDesc *kd, const uint8_t *key, int32_t len) {
+    if (!key || len <= 0 || len > 64) return;
+    char path[256];
+    ks_key_path(kd, path, sizeof(path));
+    write_key_file(path, key, len);
+    if (kd->alias[0]) {
+        int64_t kid = alias_key_id(kd->alias);
+        char id_path[256];
+        snprintf(id_path, sizeof(id_path), "/data/system/oneos_ks/id_%lld.key", (long long)kid);
+        write_key_file(id_path, key, len);
+    }
+    fprintf(stderr, "[oneos-ks] saved key alias=\"%s\" domain=%d nspace=%lld len=%d\n",
+            kd->alias, kd->domain, (long long)kd->nspace, len);
+    fflush(stderr);
+}
+
+static int32_t load_ks_key(const KeyDesc *kd, uint8_t *out, int32_t max_len) {
+    char path[256];
+    ks_key_path(kd, path, sizeof(path));
+    int fd = open(path, O_RDONLY);
+    if (fd < 0 && kd->nspace > 0) {
+        snprintf(path, sizeof(path), "/data/system/oneos_ks/id_%lld.key", (long long)kd->nspace);
+        fd = open(path, O_RDONLY);
+    }
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, out, (size_t)max_len);
+    close(fd);
+    return (n > 0) ? (int32_t)n : -1;
+}
+
+static void write_key_metadata(AParcel *out, const KeyDesc *kd) {
     AParcel_writeInt32(out, 1); /* non-null KeyMetadata */
     int32_t meta_start = AParcel_getDataPosition(out);
     AParcel_writeInt32(out, 0); /* size placeholder */
-    /* KeyDescriptor key */
+    /* KeyDescriptor key: use Domain::KEY_ID (4) + deterministic alias hash so createOperation finds exact key */
     AParcel_writeInt32(out, 1); /* non-null */
     int32_t kd_start = AParcel_getDataPosition(out);
     AParcel_writeInt32(out, 0);
-    AParcel_writeInt32(out, 0); /* domain = APP */
-    AParcel_writeInt64(out, -1); /* nspace */
-    AParcel_writeString(out, "oneos", 5); /* alias */
+    int64_t kid = (kd && kd->alias[0]) ? alias_key_id(kd->alias) : (kd ? kd->nspace : 1LL);
+    AParcel_writeInt32(out, 4); /* Domain::KEY_ID */
+    AParcel_writeInt64(out, kid);
+    AParcel_writeString(out, NULL, -1); /* alias = null for KEY_ID */
     AParcel_writeInt32(out, -1); /* blob = null */
     int32_t kd_end = AParcel_getDataPosition(out);
     AParcel_setDataPosition(out, kd_start);
@@ -204,14 +375,24 @@ static bool byte_alloc(void *data, int32_t len, int8_t **out_buf) {
     if (len < 0) {
         bb->buf = NULL;
         bb->len = -1;
-        *out_buf = NULL;
+        if (out_buf) *out_buf = NULL;
         return true;
     }
     bb->buf = (int8_t *)malloc((size_t)(len > 0 ? len : 1));
     bb->len = len;
-    *out_buf = bb->buf;
+    if (out_buf) *out_buf = bb->buf;
     return bb->buf != NULL;
 }
+
+static uint8_t g_ks_buf[8192];
+static int32_t g_ks_len = 0;
+static uint8_t g_ks_aad[1024];
+static int32_t g_ks_aad_len = 0;
+static uint8_t g_ks_key[64];
+static int32_t g_ks_key_len = 0;
+static uint8_t g_ks_iv[32];
+static int32_t g_ks_iv_len = 12;
+static int32_t g_ks_purpose = 0; /* 0 = ENCRYPT, 1 = DECRYPT */
 
 static binder_status_t ks_op_onTransact(
     AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
@@ -228,33 +409,91 @@ static binder_status_t ks_op_onTransact(
         return STATUS_OK;
     }
     AParcel_writeInt32(out, 0); /* EX_NONE */
-    if (code == 2) { /* update -> null byte[] */
-        AParcel_writeInt32(out, -1);
-    } else if (code == 3) { /* finish(byte[] input, byte[] sig) -> lossless round-trip */
+    if (code == 1) { /* updateAad(byte[] aad) */
         ByteBuf bb = { NULL, -1 };
         (void)AParcel_readByteArray(in, &bb, byte_alloc);
-        if (bb.buf && bb.len >= 16) {
-            bool is_dec = true;
-            for (int32_t i = bb.len - 16; i < bb.len; i++) {
-                if ((uint8_t)bb.buf[i] != 0xA5) { is_dec = false; break; }
-            }
-            if (is_dec) {
-                AParcel_writeByteArray(out, bb.buf, bb.len - 16);
-                free(bb.buf);
-                return STATUS_OK;
-            }
-        }
-        int32_t in_len = (bb.buf && bb.len > 0) ? bb.len : 0;
-        int8_t *enc = (int8_t *)malloc((size_t)(in_len + 16));
-        if (enc) {
-            if (in_len > 0) memcpy(enc, bb.buf, (size_t)in_len);
-            memset(enc + in_len, 0xA5, 16);
-            AParcel_writeByteArray(out, enc, in_len + 16);
-            free(enc);
-        } else {
-            AParcel_writeInt32(out, -1);
+        if (bb.buf && bb.len > 0 && g_ks_aad_len + bb.len <= (int32_t)sizeof(g_ks_aad)) {
+            memcpy(g_ks_aad + g_ks_aad_len, bb.buf, (size_t)bb.len);
+            g_ks_aad_len += bb.len;
         }
         free(bb.buf);
+    } else if (code == 2) { /* update(byte[] input) -> accumulate & return null byte[] */
+        ByteBuf bb = { NULL, -1 };
+        (void)AParcel_readByteArray(in, &bb, byte_alloc);
+        if (bb.buf && bb.len > 0 && g_ks_len + bb.len <= (int32_t)sizeof(g_ks_buf) - 32) {
+            memcpy(g_ks_buf + g_ks_len, bb.buf, (size_t)bb.len);
+            g_ks_len += bb.len;
+        }
+        free(bb.buf);
+        AParcel_writeInt32(out, -1);
+    } else if (code == 3) { /* finish(byte[] input, byte[] sig) -> real AES-GCM via BoringSSL */
+        ByteBuf bb = { NULL, -1 };
+        (void)AParcel_readByteArray(in, &bb, byte_alloc);
+        if (bb.buf && bb.len > 0 && g_ks_len + bb.len <= (int32_t)sizeof(g_ks_buf) - 32) {
+            memcpy(g_ks_buf + g_ks_len, bb.buf, (size_t)bb.len);
+            g_ks_len += bb.len;
+        }
+        free(bb.buf);
+
+        const EVP_CIPHER *cipher = (g_ks_key_len == 16 && p_evp_aes_128) ? p_evp_aes_128() :
+                                   (g_ks_key_len == 32 && p_evp_aes_256) ? p_evp_aes_256() : NULL;
+        if (cipher && p_evp_ctx_new && p_evp_ctrl && p_evp_enc_init && p_evp_dec_init) {
+            EVP_CIPHER_CTX *ctx = p_evp_ctx_new();
+            uint8_t out_buf[8192];
+            int out_len1 = 0, out_len2 = 0;
+            if (g_ks_purpose == 1 && g_ks_len >= 16) { /* DECRYPT */
+                int ct_len = g_ks_len - 16;
+                uint8_t tag[16];
+                memcpy(tag, g_ks_buf + ct_len, 16);
+                p_evp_dec_init(ctx, cipher, NULL, NULL, NULL);
+                p_evp_ctrl(ctx, 0x9 /* EVP_CTRL_GCM_SET_IVLEN */, g_ks_iv_len, NULL);
+                p_evp_dec_init(ctx, NULL, NULL, g_ks_key, g_ks_iv);
+                if (g_ks_aad_len > 0) {
+                    int dummy = 0;
+                    p_evp_dec_upd(ctx, NULL, &dummy, g_ks_aad, g_ks_aad_len);
+                }
+                p_evp_dec_upd(ctx, out_buf, &out_len1, g_ks_buf, ct_len);
+                p_evp_ctrl(ctx, 0x11 /* EVP_CTRL_GCM_SET_TAG */, 16, tag);
+                int ok = p_evp_dec_fin(ctx, out_buf + out_len1, &out_len2);
+                p_evp_ctx_free(ctx);
+                fprintf(stderr, "[oneos-ks] AES-GCM DECRYPT key_len=%d in=%d out=%d ok=%d\n",
+                        g_ks_key_len, g_ks_len, out_len1 + out_len2, ok);
+                fflush(stderr);
+                AParcel_writeByteArray(out, (const int8_t *)out_buf, out_len1 + out_len2);
+                g_ks_len = 0; g_ks_aad_len = 0;
+                return STATUS_OK;
+            } else if (g_ks_purpose == 0) { /* ENCRYPT */
+                p_evp_enc_init(ctx, cipher, NULL, NULL, NULL);
+                p_evp_ctrl(ctx, 0x9 /* EVP_CTRL_GCM_SET_IVLEN */, g_ks_iv_len, NULL);
+                p_evp_enc_init(ctx, NULL, NULL, g_ks_key, g_ks_iv);
+                if (g_ks_aad_len > 0) {
+                    int dummy = 0;
+                    p_evp_enc_upd(ctx, NULL, &dummy, g_ks_aad, g_ks_aad_len);
+                }
+                p_evp_enc_upd(ctx, out_buf, &out_len1, g_ks_buf, g_ks_len);
+                p_evp_enc_fin(ctx, out_buf + out_len1, &out_len2);
+                int total = out_len1 + out_len2;
+                p_evp_ctrl(ctx, 0x10 /* EVP_CTRL_GCM_GET_TAG */, 16, out_buf + total);
+                p_evp_ctx_free(ctx);
+                fprintf(stderr, "[oneos-ks] AES-GCM ENCRYPT key_len=%d in=%d out=%d\n",
+                        g_ks_key_len, g_ks_len, total + 16);
+                fflush(stderr);
+                AParcel_writeByteArray(out, (const int8_t *)out_buf, total + 16);
+                g_ks_len = 0; g_ks_aad_len = 0;
+                return STATUS_OK;
+            }
+            p_evp_ctx_free(ctx);
+        }
+        /* Fallback passthrough if key was not loaded */
+        if (g_ks_purpose == 1 && g_ks_len >= 16) {
+            AParcel_writeByteArray(out, (const int8_t *)g_ks_buf, g_ks_len - 16);
+        } else {
+            memset(g_ks_buf + g_ks_len, 0xA5, 16);
+            AParcel_writeByteArray(out, (const int8_t *)g_ks_buf, g_ks_len + 16);
+        }
+        g_ks_len = 0; g_ks_aad_len = 0;
+    } else if (code == 4) { /* abort() */
+        g_ks_len = 0; g_ks_aad_len = 0;
     }
     return STATUS_OK;
 }
@@ -262,7 +501,7 @@ static binder_status_t ks_op_onTransact(
 static binder_status_t ks_seclevel_onTransact(
     AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
 {
-    (void)b; (void)in;
+    (void)b;
     if (code == 0x00ffffffU) {
         AParcel_writeInt32(out, 0);
         AParcel_writeInt32(out, 4);
@@ -273,14 +512,64 @@ static binder_status_t ks_seclevel_onTransact(
         AParcel_writeString(out, "", 0);
         return STATUS_OK;
     }
-    if (code == 1 && g_ks_op != NULL) { /* createOperation -> CreateOperationResponse */
+    if (code == 1 && g_ks_op != NULL) { /* createOperation(KeyDescriptor, KeyParameter[], forced) */
+        g_ks_len = 0;
+        g_ks_aad_len = 0;
+        g_ks_purpose = 0;
+        static const uint8_t default_iv12[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+        memcpy(g_ks_iv, default_iv12, 12);
+        g_ks_iv_len = 12;
+
+        KeyDesc kd;
+        if (read_key_desc(in, &kd)) {
+            int32_t kl = load_ks_key(&kd, g_ks_key, (int32_t)sizeof(g_ks_key));
+            g_ks_key_len = (kl > 0) ? kl : 0;
+            int32_t param_count = 0;
+            if (AParcel_readInt32(in, &param_count) == STATUS_OK && param_count > 0 && param_count < 64) {
+                for (int32_t i = 0; i < param_count; i++) {
+                    int32_t p_present = 0;
+                    if (AParcel_readInt32(in, &p_present) != STATUS_OK) break;
+                    if (p_present == 0) continue;
+                    int32_t p_start = AParcel_getDataPosition(in);
+                    int32_t p_size = 0;
+                    if (AParcel_readInt32(in, &p_size) != STATUS_OK || p_size < 4) break;
+                    int32_t tag = 0;
+                    if (AParcel_readInt32(in, &tag) == STATUS_OK) {
+                        if ((uint32_t)tag == 0x900003e9U) { /* Tag::NONCE */
+                            int32_t v_present = 0, union_tag = 0;
+                            if (AParcel_readInt32(in, &v_present) == STATUS_OK && v_present != 0 &&
+                                AParcel_readInt32(in, &union_tag) == STATUS_OK) {
+                                ByteBuf ivb = { NULL, -1 };
+                                if (AParcel_readByteArray(in, &ivb, byte_alloc) == STATUS_OK &&
+                                    ivb.buf && ivb.len > 0 && ivb.len <= (int32_t)sizeof(g_ks_iv)) {
+                                    memcpy(g_ks_iv, ivb.buf, (size_t)ivb.len);
+                                    g_ks_iv_len = ivb.len;
+                                }
+                                free(ivb.buf);
+                            }
+                        } else if ((uint32_t)tag == 0x20000001U) { /* Tag::PURPOSE */
+                            int32_t v_present = 0, union_tag = 0, pval = 0;
+                            if (AParcel_readInt32(in, &v_present) == STATUS_OK && v_present != 0 &&
+                                AParcel_readInt32(in, &union_tag) == STATUS_OK &&
+                                AParcel_readInt32(in, &pval) == STATUS_OK) {
+                                g_ks_purpose = pval;
+                            }
+                        }
+                    }
+                    AParcel_setDataPosition(in, p_start + p_size);
+                }
+            }
+            fprintf(stderr, "[oneos-ks] createOperation alias=\"%s\" key_len=%d purpose=%d iv_len=%d\n",
+                    kd.alias, g_ks_key_len, g_ks_purpose, g_ks_iv_len);
+            fflush(stderr);
+        }
+
         AParcel_writeInt32(out, 0); /* EX_NONE */
         AParcel_writeInt32(out, 1); /* non-null CreateOperationResponse */
         int32_t r_start = AParcel_getDataPosition(out);
         AParcel_writeInt32(out, 0);
         AParcel_writeStrongBinder(out, g_ks_op);
         AParcel_writeInt32(out, 0); /* operationChallenge = null */
-        /* KeyParameters parameters (with 12-byte GCM NONCE tag 0x900003e9) */
         AParcel_writeInt32(out, 1); /* non-null KeyParameters */
         int32_t kp_start = AParcel_getDataPosition(out);
         AParcel_writeInt32(out, 0);
@@ -289,11 +578,9 @@ static binder_status_t ks_seclevel_onTransact(
         int32_t p_start = AParcel_getDataPosition(out);
         AParcel_writeInt32(out, 0);
         AParcel_writeInt32(out, (int32_t)0x900003e9U); /* Tag::NONCE */
-        /* KeyParameterValue union: non-null(1), tag=14 (blob), byte[12] */
         AParcel_writeInt32(out, 1);
         AParcel_writeInt32(out, 14);
-        static const int8_t iv12[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
-        AParcel_writeByteArray(out, iv12, 12);
+        AParcel_writeByteArray(out, (const int8_t *)g_ks_iv, g_ks_iv_len);
         int32_t p_end = AParcel_getDataPosition(out);
         AParcel_setDataPosition(out, p_start);
         AParcel_writeInt32(out, p_end - p_start);
@@ -309,9 +596,45 @@ static binder_status_t ks_seclevel_onTransact(
         AParcel_setDataPosition(out, r_end);
         return STATUS_OK;
     }
-    if (code == 2 || code == 3 || code == 4) { /* generateKey / importKey / importWrappedKey -> KeyMetadata */
+    if (code == 2 || code == 3 || code == 4) { /* generateKey(2) / importKey(3) / importWrappedKey(4) */
+        KeyDesc kd;
+        if (read_key_desc(in, &kd)) {
+            if (code == 3) { /* importKey(key, attestationKey, params, flags, keyData) */
+                KeyDesc att;
+                (void)read_key_desc(in, &att);
+                int32_t param_count = 0;
+                if (AParcel_readInt32(in, &param_count) == STATUS_OK && param_count > 0 && param_count < 128) {
+                    for (int32_t i = 0; i < param_count; i++) {
+                        int32_t p_present = 0;
+                        if (AParcel_readInt32(in, &p_present) != STATUS_OK) break;
+                        if (p_present == 0) continue;
+                        int32_t p_start = AParcel_getDataPosition(in);
+                        int32_t p_size = 0;
+                        if (AParcel_readInt32(in, &p_size) != STATUS_OK || p_size < 4) break;
+                        AParcel_setDataPosition(in, p_start + p_size);
+                    }
+                }
+                int32_t flags = 0;
+                (void)AParcel_readInt32(in, &flags);
+                ByteBuf kdata = { NULL, -1 };
+                if (AParcel_readByteArray(in, &kdata, byte_alloc) == STATUS_OK && kdata.buf && kdata.len > 0) {
+                    save_ks_key(&kd, (const uint8_t *)kdata.buf, kdata.len);
+                }
+                free(kdata.buf);
+            } else if (code == 2) { /* generateKey -> 32 random bytes */
+                uint8_t rnd[32];
+                int ufd = open("/dev/urandom", O_RDONLY);
+                if (ufd >= 0) {
+                    (void)read(ufd, rnd, sizeof(rnd));
+                    close(ufd);
+                } else {
+                    memset(rnd, 0x42, sizeof(rnd));
+                }
+                save_ks_key(&kd, rnd, 32);
+            }
+        }
         AParcel_writeInt32(out, 0); /* EX_NONE */
-        write_key_metadata(out);
+        write_key_metadata(out, &kd);
         return STATUS_OK;
     }
     AParcel_writeInt32(out, 0);
@@ -322,7 +645,7 @@ static binder_status_t ks_seclevel_onTransact(
 static binder_status_t keystore_onTransact(
     AIBinder *b, transaction_code_t code, const AParcel *in, AParcel *out)
 {
-    (void)b; (void)in;
+    (void)b;
     if (code == 0x00ffffffU) {
         AParcel_writeInt32(out, 0);
         AParcel_writeInt32(out, 4);
@@ -338,13 +661,15 @@ static binder_status_t keystore_onTransact(
         AParcel_writeStrongBinder(out, g_ks_seclevel);
         return STATUS_OK;
     }
-    if (code == 2 && g_ks_seclevel != NULL) { /* getKeyEntry -> KeyEntryResponse */
+    if (code == 2 && g_ks_seclevel != NULL) { /* getKeyEntry(KeyDescriptor) -> KeyEntryResponse */
+        KeyDesc kd;
+        (void)read_key_desc(in, &kd);
         AParcel_writeInt32(out, 0); /* EX_NONE */
         AParcel_writeInt32(out, 1); /* non-null KeyEntryResponse */
         int32_t e_start = AParcel_getDataPosition(out);
         AParcel_writeInt32(out, 0);
         AParcel_writeStrongBinder(out, g_ks_seclevel);
-        write_key_metadata(out);
+        write_key_metadata(out, &kd);
         int32_t e_end = AParcel_getDataPosition(out);
         AParcel_setDataPosition(out, e_start);
         AParcel_writeInt32(out, e_end - e_start);
@@ -398,6 +723,8 @@ static const StubSpec kStubs[] = {
     { "android.hardware.uwb.IUwb/default", "android.hardware.uwb.IUwb", true, false },
     { "android.hardware.wifi.IWifi/default", "android.hardware.wifi.IWifi", true, false },
     { "android.hardware.bluetooth.IBluetoothHci/default", "android.hardware.bluetooth.IBluetoothHci", true, false },
+    { "android.hardware.secure_element.ISecureElement/SIM1", "android.hardware.secure_element.ISecureElement", true, false },
+    { "android.hardware.usb.gadget.IUsbGadget/default", "android.hardware.usb.gadget.IUsbGadget", true, false },
     { "media.camera", "android.hardware.ICameraService", false, false },
     { "media.extractor", "android.media.IMediaExtractorService", false, false },
     { "media.metrics", "android.media.IMediaMetricsService", false, false },
@@ -420,6 +747,7 @@ int main(void) {
     if (!add_service || !start_pool || !join_pool) return 2;
 
     start_pool();
+    init_libcrypto();
     AIBinder_Class *ks_sl_cls = AIBinder_Class_define(
         "android.system.keystore2.IKeystoreSecurityLevel",
         dummy_onCreate, dummy_onDestroy, ks_seclevel_onTransact);
@@ -439,6 +767,8 @@ int main(void) {
         AIBinder_Class_onTransact fn = kStubs[i].is_apex ? apex_onTransact : stub_onTransact;
         if (strcmp(kStubs[i].name, "android.system.keystore2.IKeystoreService/default") == 0) {
             fn = keystore_onTransact;
+        } else if (strcmp(kStubs[i].name, "vold") == 0) {
+            fn = vold_onTransact;
         }
         AIBinder_Class *cls = AIBinder_Class_define(kStubs[i].desc, dummy_onCreate, dummy_onDestroy, fn);
         if (!cls) continue;

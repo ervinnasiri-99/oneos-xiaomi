@@ -11,6 +11,7 @@ BASE="/data/adb/oneos-mi"
 BB="/data/adb/ksu/bin/busybox"
 GUEST="${ONEOS_GUEST:-aosp16}"
 TIMEOUT="${ONEOS_TIMEOUT:-30}"
+IPC_DIR="${ONEOS_IPC_DIR:-}"
 GDIR="$BASE/guests/$GUEST"
 ROOTFS="$GDIR/rootfs"
 GDATA="$GDIR/data"
@@ -22,7 +23,20 @@ LOG="$BASE/logs/virtual-${GUEST}.log"
 /system/bin/sh "$BASE/bin/guest_prepare.sh"
 
 chmod 0666 "$BDIR/binder" "$BDIR/hwbinder" "$BDIR/vndbinder" 2>/dev/null || true
-mkdir -p "$GDATA/oneos_bin" "$GDATA/system/environ" "$GDATA/local/tmp" "$BASE/logs"
+mkdir -p "$GDATA/oneos_bin" "$GDATA/system/environ" "$GDATA/local/tmp" "$BASE/logs" "$BASE/run"
+# Prepare an isolated 512 KiB fake FRP block device (loop-backed inside guest data; host /dev/block/* stays 100% hidden!)
+FRP_IMG="$GDATA/oneos_frp.img"
+if [ ! -f "$FRP_IMG" ]; then
+    "$BB" dd if=/dev/zero of="$FRP_IMG" bs=1024 count=512 2>/dev/null || true
+fi
+FRP_LOOP=$("$BB" losetup -f 2>/dev/null || true)
+if [ -n "$FRP_LOOP" ]; then
+    if "$BB" losetup "$FRP_LOOP" "$FRP_IMG" 2>/dev/null; then
+        echo "$FRP_LOOP" >> "$BASE/run/guest.loops"
+    else
+        FRP_LOOP=""
+    fi
+fi
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
 for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub oneos-bpf-clone; do
@@ -44,6 +58,8 @@ set +e
     ROOTFS='$ROOTFS'
     GDATA='$GDATA'
     BDIR='$BDIR'
+    IPC_DIR='$IPC_DIR'
+    FRP_LOOP='$FRP_LOOP'
 
     \"\$BB\" mount --make-rprivate /
 
@@ -91,6 +107,18 @@ set +e
         fi
     fi
     \"\$BB\" mount --rbind /dev \"\$ROOTFS/dev\"
+    # Zero-brick block isolation: hide all host /dev/block/* and expose ONLY the isolated loop-backed fake FRP file
+    if [ -d \"\$ROOTFS/dev/block\" ]; then
+        \"\$BB\" mount -t tmpfs -o size=2M,mode=0755 tmpfs \"\$ROOTFS/dev/block\" 2>/dev/null || true
+        if [ -n \"\$FRP_LOOP\" ] && [ -b \"\$FRP_LOOP\" ]; then
+            mkdir -p \"\$ROOTFS/dev/block/by-name\"
+            touch \"\$ROOTFS/dev/block/by-name/frp\"
+            \"\$BB\" mount --bind \"\$FRP_LOOP\" \"\$ROOTFS/dev/block/by-name/frp\" 2>/dev/null || true
+            chown 1000:1000 \"\$ROOTFS/dev/block/by-name/frp\" 2>/dev/null || true
+            chmod 0660 \"\$ROOTFS/dev/block/by-name/frp\" 2>/dev/null || true
+            chcon u:object_r:frp_block_device:s0 \"\$ROOTFS/dev/block/by-name/frp\" 2>/dev/null || true
+        fi
+    fi
     \"\$BB\" mount --bind \"\$BDIR\" \"\$ROOTFS/dev/binderfs\"
     \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/dev/socket\"
     for lsock in logdw logdr; do
@@ -102,6 +130,10 @@ set +e
 
     # Bind isolated guest /data (never host /data!)
     \"\$BB\" mount --bind \"\$GDATA\" \"\$ROOTFS/data\"
+    if [ -n \"\$IPC_DIR\" ] && [ -d \"\$IPC_DIR\" ]; then
+        mkdir -p \"\$ROOTFS/data/oneos_ipc\"
+        \"\$BB\" mount --bind \"\$IPC_DIR\" \"\$ROOTFS/data/oneos_ipc\"
+    fi
 
     # Scrub system-server-only initializer classes from preloaded-classes (read-only image untouched!)
     if [ -f \"\$ROOTFS/system/etc/preloaded-classes\" ]; then
@@ -276,15 +308,15 @@ set +e
         sleep 0.2
     fi
 
-    # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 75s for systemReady + SystemUI + Launcher3)
+    # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 110s for BOOT_COMPLETED + Launcher3)
     ZYG_PID=""
     if [ -x /data/oneos_bin/oneos-zygote-launcher ]; then
-        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 90s) ==='
+        echo '=== AOSP 16 ISOLATED ZYGOTE + SYSTEM_SERVER (max 110s) ==='
         /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
         ZYG_PID=\$!
         t=0
         UI_SEEN=0
-        while [ \$t -lt 90 ]; do
+        while [ \$t -lt 110 ]; do
             sleep 3
             t=\$((t + 3))
             if ! kill -0 \$ZYG_PID 2>/dev/null; then
@@ -297,38 +329,73 @@ set +e
             if echo \"\$SS_LINE\" | grep -qE 'launcher3'; then
                 UI_SEEN=\$((UI_SEEN + 1))
                 if [ \"\$UI_SEEN\" -ge 2 ]; then
-                    echo \"[\${t}s] AOSP 16 Launcher3 running — starting Settings (-W) and waking SystemUI...\"
-                    timeout 25 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
-                    sleep 4
+                    echo \"[\${t}s] AOSP 16 Launcher3 running — provisioning, unlocking & bringing HOME to front...\"
+                    /system/bin/settings put global device_provisioned 1 2>/dev/null || true
+                    /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
+                    /system/bin/settings put system screen_off_timeout 600000 2>/dev/null || true
+                    /system/bin/svc power stayon true 2>/dev/null || true
                     /system/bin/locksettings set-disabled true 2>/dev/null || true
-                    /system/bin/input keyevent 223 2>/dev/null || true
-                    sleep 1
                     /system/bin/input keyevent 224 2>/dev/null || true
-                    sleep 2
                     /system/bin/wm dismiss-keyguard 2>/dev/null || true
                     /system/bin/input keyevent 82 2>/dev/null || true
                     /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
-                    timeout 15 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
-                    sleep 5
+                    timeout 15 /system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
+                    /system/bin/input keyevent 224 2>/dev/null || true
+                    sleep 3
                     break
                 fi
-            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 60 ]; then
-                echo \"[\${t}s] Triggering AOSP 16 Settings (-W) + SystemUI wake/dismiss cycle...\"
-                timeout 25 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
-                sleep 4
+            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 96 ]; then
+                echo \"[\${t}s] Fallback trigger: launching HOME...\"
+                /system/bin/settings put global device_provisioned 1 2>/dev/null || true
+                /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
                 /system/bin/locksettings set-disabled true 2>/dev/null || true
-                /system/bin/input keyevent 223 2>/dev/null || true
-                sleep 1
                 /system/bin/input keyevent 224 2>/dev/null || true
-                sleep 2
                 /system/bin/wm dismiss-keyguard 2>/dev/null || true
-                /system/bin/input keyevent 82 2>/dev/null || true
-                /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
-                timeout 15 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
+                timeout 15 /system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || true
                 sleep 5
                 break
             fi
         done
+        if [ -n \"\$IPC_DIR\" ] && [ -d /data/oneos_ipc ]; then
+            echo '=== PHASE 2 LIVE FRAME & TOUCH BRIDGE ACTIVE ==='
+            # Capture initial frame before signaling host to raise fullscreen SurfaceControl
+            if timeout 15 /system/bin/screencap /data/oneos_ipc/guest_frame.tmp 2>/dev/null; then
+                mv -f /data/oneos_ipc/guest_frame.tmp /data/oneos_ipc/guest_frame.raw
+            fi
+            touch /data/oneos_ipc/guest.ready
+
+            # Background touch injector reading TAP / SWIPE / KEY lines from host touch-router FIFO
+            TOUCH_LOOP_PID=""
+            if [ -p /data/oneos_ipc/touch.fifo ]; then
+                (
+                    exec 3<>/data/oneos_ipc/touch.fifo
+                    while [ ! -f /data/oneos_ipc/guest.stop ]; do
+                        if read -r cmd a b c d e <&3; then
+                            case \"\$cmd\" in
+                                TAP)   /system/bin/input tap \"\$a\" \"\$b\" >/dev/null 2>&1 & ;;
+                                SWIPE) /system/bin/input swipe \"\$a\" \"\$b\" \"\$c\" \"\$d\" \"\$e\" >/dev/null 2>&1 & ;;
+                                KEY)   /system/bin/input keyevent \"\$a\" >/dev/null 2>&1 & ;;
+                            esac
+                        else
+                            sleep 0.05
+                        fi
+                    done
+                ) &
+                TOUCH_LOOP_PID=\$!
+            fi
+
+            # Live v1 raw frame streaming loop (atomic rename on RAM tmpfs, zero UFS wear)
+            while [ ! -f /data/oneos_ipc/guest.stop ] && kill -0 \$ZYG_PID 2>/dev/null; do
+                if timeout 5 /system/bin/screencap /data/oneos_ipc/guest_frame.tmp 2>/dev/null; then
+                    mv -f /data/oneos_ipc/guest_frame.tmp /data/oneos_ipc/guest_frame.raw
+                else
+                    sleep 0.1
+                fi
+            done
+            [ -n \"\$TOUCH_LOOP_PID\" ] && kill -TERM \"\$TOUCH_LOOP_PID\" 2>/dev/null || true
+            echo '=== PHASE 2 LIVE BRIDGE STOPPED CLEANLY ==='
+        fi
+
         echo '=== AOSP 16 SF DUMP + VIRTUAL SCREENCAP PROBE ==='
         timeout 4 /system/bin/dumpsys SurfaceFlinger > /data/local/tmp/sf_dump.txt 2>/dev/null || true
         if timeout 15 /system/bin/screencap -p /data/local/tmp/aosp16_virtual.png 2>/data/local/tmp/screencap.err; then
@@ -336,31 +403,27 @@ set +e
         else
             cat /data/local/tmp/screencap.err 2>/dev/null | head -n 5 || true
         fi
+        if timeout 15 /system/bin/screencap /data/local/tmp/aosp16_raw.bin 2>/dev/null; then
+            RAW_BYTES=\$(wc -c < /data/local/tmp/aosp16_raw.bin 2>/dev/null || echo 0)
+            echo \"VIRTUAL_RAW_BYTES=\$RAW_BYTES\"
+            rm -f /data/local/tmp/aosp16_raw.bin
+        fi
         PNG_BYTES=\$(wc -c < /data/local/tmp/aosp16_virtual.png 2>/dev/null || echo 0)
         echo \"VIRTUAL_PNG_BYTES=\$PNG_BYTES\"
-        if [ \"\$PNG_BYTES\" -le 20000 ]; then
-            echo '=== FALLBACK: FORCE-STOP SYSTEMUI SCRIM + RECAPTURE ==='
-            /system/bin/am force-stop com.android.systemui 2>/dev/null || true
-            pkill -f com.android.systemui 2>/dev/null || true
-            /system/bin/am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS 2>/dev/null || true
-            timeout 15 /system/bin/am start -W -n com.android.settings/.Settings 2>/dev/null || true
-            sleep 4
-            timeout 4 /system/bin/dumpsys SurfaceFlinger > /data/local/tmp/sf_dump_nosysui.txt 2>/dev/null || true
-            if timeout 15 /system/bin/screencap -p /data/local/tmp/aosp16_virtual.png 2>/data/local/tmp/screencap.err; then
-                ls -lh /data/local/tmp/aosp16_virtual.png
-            fi
-            PNG_BYTES2=\$(wc -c < /data/local/tmp/aosp16_virtual.png 2>/dev/null || echo 0)
-            echo \"VIRTUAL_PNG_BYTES_AFTER_FALLBACK=\$PNG_BYTES2\"
-        fi
+        echo '=== AOSP 16 USER & TOP ACTIVITY ==='
+        timeout 3 /system/bin/dumpsys user 2>/dev/null | grep -E 'UserInfo|State:|mUnlocked' | head -n 10 || true
+        timeout 3 /system/bin/dumpsys activity activities 2>/dev/null | grep -E 'ResumedActivity|mFocusedApp|FallbackHome|Launcher' | head -n 12 || true
+        echo '=== AOSP 16 USER UNLOCK LOGCAT ==='
+        timeout 4 /system/bin/logcat -d -t 500 2>/dev/null | grep -iE 'UserController|FallbackHome|Launcher3|OnBootPhase_1000' | tail -n 20 || true
         echo '=== AOSP 16 LIVE WINDOWS ==='
         timeout 3 /system/bin/dumpsys window windows 2>/dev/null | grep -E 'Window #|mCurrentFocus|mFocusedApp' | head -n 15 || true
         kill -0 \$ZYG_PID 2>/dev/null && echo \"AOSP16_ZYGOTE_ALIVE=1 pid=\$ZYG_PID\" || echo 'AOSP16_ZYGOTE_ALIVE=0'
         echo '=== ISOLATED ZYGOTE LOGCAT (tail 25) ==='
-        /system/bin/logcat -d --pid=\$ZYG_PID 2>&1 | tail -n 25 || true
+        timeout 4 /system/bin/logcat -d -t 300 --pid=\$ZYG_PID 2>&1 | tail -n 25 || true
         SS_PID=\$(ps -o pid,ppid -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1; exit}')
         if [ -n \"\$SS_PID\" ]; then
             echo \"=== ISOLATED CHILD (pid=\$SS_PID) LOGCAT (tail 30) ===\"
-            /system/bin/logcat -d --pid=\$SS_PID 2>&1 | tail -n 30 || true
+            timeout 4 /system/bin/logcat -d -t 300 --pid=\$SS_PID 2>&1 | tail -n 30 || true
         fi
     fi
 
@@ -416,4 +479,7 @@ RC=$?
 set -e
 
 echo "VIRTUAL_TEST_RC=$RC" | tee -a "$LOG"
+if [ -n "$FRP_LOOP" ]; then
+    "$BB" losetup -d "$FRP_LOOP" 2>/dev/null || true
+fi
 /data/adb/ksu/bin/resetprop -n --delete sys.cppreopt 2>/dev/null || true

@@ -271,6 +271,7 @@ int main(int argc, char **argv) {
 
     int cur_buf = 0;
     uint64_t last_mtime_ns = 0;
+    uint64_t last_ino = 0;
     uint64_t frames = 0;
     uint32_t tick = 0;
 
@@ -291,24 +292,27 @@ int main(int argc, char **argv) {
             }
         } else if (frame_file && frame_file[0]) {
             struct stat st;
-            if (stat(frame_file, &st) == 0 && static_cast<size_t>(st.st_size) >= frame_bytes + 16) {
+            if (stat(frame_file, &st) == 0 && static_cast<size_t>(st.st_size) >= frame_bytes + 12) {
                 uint64_t mt = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL +
                               static_cast<uint64_t>(st.st_mtim.tv_nsec);
-                if (mt != last_mtime_ns) {
+                uint64_t ino = static_cast<uint64_t>(st.st_ino);
+                if (mt != last_mtime_ns || ino != last_ino) {
                     int fd = open(frame_file, O_RDONLY);
                     if (fd >= 0) {
+                        size_t hdr_len = (static_cast<size_t>(st.st_size) >= frame_bytes + 16) ? 16 : 12;
                         uint32_t hdr[4] = {0};
-                        if (read_exact(fd, hdr, sizeof(hdr)) &&
+                        if (read_exact(fd, hdr, hdr_len) &&
                             hdr[0] == width && hdr[1] == height &&
                             read_exact(fd, raw, frame_bytes)) {
                             last_mtime_ns = mt;
+                            last_ino = ino;
                             updated = true;
                         }
                         close(fd);
                     }
                 }
             }
-            if (!updated) usleep(33000);
+            if (!updated) usleep(25000);
         } else {
             usleep(100000);
         }

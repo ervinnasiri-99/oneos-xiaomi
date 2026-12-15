@@ -13,6 +13,7 @@ const RUNTIME_SCRIPTS: &[&str] = &[
     "binderfs_init.sh",
     "guest_prepare.sh",
     "guest_start_virtual.sh",
+    "guest_start_fullscreen.sh",
     "guest_stop.sh",
     "cleanup.sh",
     "smoke_test.sh",
@@ -72,6 +73,10 @@ pub fn deploy_runtime(adb: &AdbClient, repo_dir: &Path) -> Result<()> {
         "oneos-zygote-launcher",
         "oneos-prop-sink",
         "oneos-apex-stub",
+        "oneos-bpf-clone",
+        "oneos-watchdog",
+        "oneos-touch-router",
+        "oneos-display-presenter",
     ] {
         let local_bin = repo_dir
             .join("device")
@@ -116,7 +121,13 @@ pub fn run_ipc_test(adb: &AdbClient) -> Result<()> {
     Ok(())
 }
 
-pub fn start_guest(adb: &AdbClient, guest: &str, mode: &str, timeout_secs: u32) -> Result<()> {
+pub fn start_guest(
+    adb: &AdbClient,
+    guest: &str,
+    mode: &str,
+    timeout_secs: u32,
+    dry_run: bool,
+) -> Result<()> {
     validate_guest_name(guest)?;
     match mode {
         "virtual" => {
@@ -127,10 +138,23 @@ pub fn start_guest(adb: &AdbClient, guest: &str, mode: &str, timeout_secs: u32) 
             println!("{}", redact_pii(&out));
         }
         "fullscreen" => {
-            bail!("Fullscreen SurfaceFlinger handoff is scheduled for Phase 2 (requires hardware watchdog). Use `--mode virtual` in Phase 1.");
+            let dry = if dry_run { 1 } else { 0 };
+            let cmd = format!(
+                "ONEOS_GUEST={guest} ONEOS_TIMEOUT={timeout_secs} ONEOS_DRY_RUN={dry} /system/bin/sh {DEVICE_BIN}/guest_start_fullscreen.sh"
+            );
+            let out = adb.su_script(&cmd)?;
+            println!("{}", redact_pii(&out));
         }
         other => bail!("Unsupported mode `{other}`. Use `virtual` or `fullscreen`."),
     }
+    Ok(())
+}
+
+pub fn confirm_session(adb: &AdbClient) -> Result<()> {
+    adb.su_script(&format!(
+        "mkdir -p {DEVICE_ROOT}/run && touch {DEVICE_ROOT}/run/watchdog.confirm && echo WATCHDOG_CONFIRM_WRITTEN=1"
+    ))?;
+    println!("[OK] fullscreen session confirmed (60s timer disarmed; Vol+ & Vol- 3s remains active)");
     Ok(())
 }
 
