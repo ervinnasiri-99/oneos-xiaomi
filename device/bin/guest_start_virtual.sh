@@ -269,6 +269,12 @@ set +e
         IDMAP_PID=\$!
         sleep 0.2
     fi
+    SWCODEC_PID=""
+    if [ -x /apex/com.android.media.swcodec/bin/mediaswcodec ]; then
+        /apex/com.android.media.swcodec/bin/mediaswcodec > /data/local/tmp/swcodec.log 2>&1 &
+        SWCODEC_PID=\$!
+        sleep 0.2
+    fi
 
     # 5. Launch isolated AOSP 16 zygote + system_server (wait up to 75s for systemReady + SystemUI + Launcher3)
     ZYG_PID=""
@@ -373,6 +379,7 @@ set +e
     kill -TERM \$SF_PID 2>/dev/null || true
     [ -n \"\$INSTALLD_PID\" ] && kill -TERM \$INSTALLD_PID 2>/dev/null || true
     [ -n \"\$IDMAP_PID\" ] && kill -TERM \$IDMAP_PID 2>/dev/null || true
+    [ -n \"\$SWCODEC_PID\" ] && kill -TERM \$SWCODEC_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && kill -TERM \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && kill -TERM \$APEX_PID 2>/dev/null || true
     [ -n \"\$HEALTH_PID\" ] && kill -TERM \$HEALTH_PID 2>/dev/null || true
@@ -382,6 +389,7 @@ set +e
     kill -KILL \$SF_PID 2>/dev/null || true
     [ -n \"\$INSTALLD_PID\" ] && kill -KILL \$INSTALLD_PID 2>/dev/null || true
     [ -n \"\$IDMAP_PID\" ] && kill -KILL \$IDMAP_PID 2>/dev/null || true
+    [ -n \"\$SWCODEC_PID\" ] && kill -KILL \$SWCODEC_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && kill -KILL \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && kill -KILL \$APEX_PID 2>/dev/null || true
     [ -n \"\$HEALTH_PID\" ] && kill -KILL \$HEALTH_PID 2>/dev/null || true
@@ -390,6 +398,7 @@ set +e
     wait \$SF_PID 2>/dev/null || true
     [ -n \"\$INSTALLD_PID\" ] && wait \$INSTALLD_PID 2>/dev/null || true
     [ -n \"\$IDMAP_PID\" ] && wait \$IDMAP_PID 2>/dev/null || true
+    [ -n \"\$SWCODEC_PID\" ] && wait \$SWCODEC_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && wait \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && wait \$APEX_PID 2>/dev/null || true
     [ -n \"\$HEALTH_PID\" ] && wait \$HEALTH_PID 2>/dev/null || true
