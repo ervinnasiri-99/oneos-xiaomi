@@ -14,6 +14,7 @@ const RUNTIME_SCRIPTS: &[&str] = &[
     "guest_prepare.sh",
     "guest_start_virtual.sh",
     "guest_start_fullscreen.sh",
+    "standby_detach.sh",
     "guest_stop.sh",
     "cleanup.sh",
     "smoke_test.sh",
@@ -77,6 +78,7 @@ pub fn deploy_runtime(adb: &AdbClient, repo_dir: &Path) -> Result<()> {
         "oneos-watchdog",
         "oneos-touch-router",
         "oneos-display-presenter",
+        "oneos-input-injector",
     ] {
         let local_bin = repo_dir
             .join("device")
@@ -126,6 +128,8 @@ pub fn start_guest(
     guest: &str,
     mode: &str,
     timeout_secs: u32,
+    refresh_hz: u32,
+    standby: bool,
     dry_run: bool,
 ) -> Result<()> {
     validate_guest_name(guest)?;
@@ -139,8 +143,9 @@ pub fn start_guest(
         }
         "fullscreen" => {
             let dry = if dry_run { 1 } else { 0 };
+            let sb = if standby { 1 } else { 0 };
             let cmd = format!(
-                "ONEOS_GUEST={guest} ONEOS_TIMEOUT={timeout_secs} ONEOS_DRY_RUN={dry} /system/bin/sh {DEVICE_BIN}/guest_start_fullscreen.sh"
+                "ONEOS_GUEST={guest} ONEOS_TIMEOUT={timeout_secs} ONEOS_REFRESH_HZ={refresh_hz} ONEOS_STANDBY={sb} ONEOS_DRY_RUN={dry} /system/bin/sh {DEVICE_BIN}/guest_start_fullscreen.sh"
             );
             let out = adb.su_script(&cmd)?;
             println!("{}", redact_pii(&out));

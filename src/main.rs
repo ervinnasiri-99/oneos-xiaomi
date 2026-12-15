@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[command(
     name = "oneos-mi",
     version,
-    about = "Zero-brick containerized multi-OS controller for Xiaomi Redmi Note 15 Pro 4G (charoite)"
+    about = "ErvinOS — Zero-brick containerized multi-OS controller for Xiaomi Redmi Note 15 Pro 4G (charoite)"
 )]
 struct Cli {
     /// Optional ADB device serial/transport
@@ -51,6 +51,12 @@ enum Commands {
         /// Auto-return watchdog timeout in seconds
         #[arg(long, default_value_t = 60)]
         timeout: u32,
+        /// Target refresh rate in Hz for fullscreen mode (60, 90, or 120)
+        #[arg(long, default_value_t = 120)]
+        hz: u32,
+        /// Perform Full Stop on return to HyperOS instead of keeping guest warm in <1s Standby
+        #[arg(long)]
+        cold_stop: bool,
         /// Verify fullscreen components without taking over screen or grabbing touch
         #[arg(long)]
         dry_run: bool,
@@ -98,9 +104,11 @@ fn main() -> Result<()> {
             guest,
             mode,
             timeout,
+            hz,
+            cold_stop,
             dry_run,
         } => {
-            runtime::start_guest(&adb, &guest, &mode, timeout, dry_run)?;
+            runtime::start_guest(&adb, &guest, &mode, timeout, hz, !cold_stop, dry_run)?;
         }
         Commands::Confirm => {
             runtime::confirm_session(&adb)?;

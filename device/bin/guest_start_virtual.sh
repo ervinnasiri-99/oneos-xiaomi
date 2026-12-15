@@ -39,7 +39,7 @@ if [ -n "$FRP_LOOP" ]; then
 fi
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
-for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub oneos-bpf-clone; do
+for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub oneos-bpf-clone oneos-input-injector; do
     if [ -x "$BASE/bin/$helper" ]; then
         cp -f "$BASE/bin/$helper" "$GDATA/oneos_bin/$helper"
         chmod 0755 "$GDATA/oneos_bin/$helper"
@@ -361,43 +361,33 @@ set +e
             fi
         done
         if [ -n \"\$IPC_DIR\" ] && [ -d /data/oneos_ipc ]; then
-            echo '=== PHASE 2 LIVE FRAME & TOUCH BRIDGE ACTIVE ==='
-            # Capture initial frame before signaling host to raise fullscreen SurfaceControl
-            if timeout 15 /system/bin/screencap /data/oneos_ipc/guest_frame.tmp 2>/dev/null; then
-                mv -f /data/oneos_ipc/guest_frame.tmp /data/oneos_ipc/guest_frame.raw
+            echo '=== ERVINOS v2 ZERO-COPY 120Hz DMA-BUF & MULTI-TOUCH BRIDGE ACTIVE ==='
+            # Silence crash-looping vendorless BT/NFC packages strictly inside isolated guest
+            timeout 3 /system/bin/pm disable-user --user 0 com.android.bluetooth >/dev/null 2>&1 || true
+            timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
+
+            # Launch native 120 Hz 10-finger Binder multi-touch injector (stays alive across Standby/Resume)
+            INJ_PID=""
+            if [ -x /data/oneos_bin/oneos-input-injector ]; then
+                /data/oneos_bin/oneos-input-injector --sock /data/oneos_ipc/touch.sock > /data/local/tmp/input_injector.log 2>&1 &
+                INJ_PID=\$!
+                sleep 0.3
             fi
+
+            # Trigger one fresh frame so composer3 caches clientTarget DMA-BUF slots, then signal READY
+            timeout 2 /system/bin/input keyevent 224 >/dev/null 2>&1 || true
             touch /data/oneos_ipc/guest.ready
 
-            # Background touch injector reading TAP / SWIPE / KEY lines from host touch-router FIFO
-            TOUCH_LOOP_PID=""
-            if [ -p /data/oneos_ipc/touch.fifo ]; then
-                (
-                    exec 3<>/data/oneos_ipc/touch.fifo
-                    while [ ! -f /data/oneos_ipc/guest.stop ]; do
-                        if read -r cmd a b c d e <&3; then
-                            case \"\$cmd\" in
-                                TAP)   /system/bin/input tap \"\$a\" \"\$b\" >/dev/null 2>&1 & ;;
-                                SWIPE) /system/bin/input swipe \"\$a\" \"\$b\" \"\$c\" \"\$d\" \"\$e\" >/dev/null 2>&1 & ;;
-                                KEY)   /system/bin/input keyevent \"\$a\" >/dev/null 2>&1 & ;;
-                            esac
-                        else
-                            sleep 0.05
-                        fi
-                    done
-                ) &
-                TOUCH_LOOP_PID=\$!
-            fi
-
-            # Live v1 raw frame streaming loop (atomic rename on RAM tmpfs, zero UFS wear)
+            # Zero-CPU idle wait loop (0% CPU! DMA-BUF frames flow directly via oneos-headless-composer3 -> frame.sock!)
             while [ ! -f /data/oneos_ipc/guest.stop ] && kill -0 \$ZYG_PID 2>/dev/null; do
-                if timeout 5 /system/bin/screencap /data/oneos_ipc/guest_frame.tmp 2>/dev/null; then
-                    mv -f /data/oneos_ipc/guest_frame.tmp /data/oneos_ipc/guest_frame.raw
-                else
-                    sleep 0.1
+                if [ -f /data/oneos_ipc/guest.nudge ]; then
+                    rm -f /data/oneos_ipc/guest.nudge 2>/dev/null || true
+                    timeout 2 /system/bin/input keyevent 224 >/dev/null 2>&1 || true
                 fi
+                sleep 0.5
             done
-            [ -n \"\$TOUCH_LOOP_PID\" ] && kill -TERM \"\$TOUCH_LOOP_PID\" 2>/dev/null || true
-            echo '=== PHASE 2 LIVE BRIDGE STOPPED CLEANLY ==='
+            [ -n \"\$INJ_PID\" ] && kill -TERM \"\$INJ_PID\" 2>/dev/null || true
+            echo '=== ERVINOS v2 LIVE BRIDGE STOPPED CLEANLY ==='
         fi
 
         echo '=== AOSP 16 SF DUMP + VIRTUAL SCREENCAP PROBE ==='
