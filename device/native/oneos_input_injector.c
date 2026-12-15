@@ -34,7 +34,7 @@
 
 #define IINPUTMANAGER_DESC "android.hardware.input.IInputManager"
 #define TX_INJECT_INPUT_EVENT (FIRST_CALL_TRANSACTION + 10) /* tx 11 */
-#define PARCEL_TOKEN_MOTION_EVENT 2
+#define PARCEL_TOKEN_MOTION_EVENT 1 /* InputEvent.PARCEL_TOKEN_MOTION_EVENT == 1 (KeyEvent == 2) */
 #define SOURCE_TOUCHSCREEN 0x00001002U
 
 typedef AIBinder *(*fn_get_service)(const char *instance);

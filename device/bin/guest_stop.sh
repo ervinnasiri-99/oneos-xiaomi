@@ -25,15 +25,20 @@ fi
 sleep 0.2
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
-# Clean any orphaned guest container helpers (strictly inside guest root/cgroup, never host PIDs!)
+# Clean any orphaned guest container processes strictly inside non-host oneos-mi mount namespaces
+HOST_MNT_NS=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+if [ -n "$HOST_MNT_NS" ]; then
+    for p in $(grep -l 'oneos-mi' /proc/[0-9]*/mountinfo 2>/dev/null | sed 's|/proc/||;s|/mountinfo||' || true); do
+        [ "$p" = "1" ] && continue
+        [ "$p" = "$$" ] && continue
+        P_NS=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+        if [ -n "$P_NS" ] && [ "$P_NS" != "$HOST_MNT_NS" ]; then
+            kill -KILL "$p" 2>/dev/null || true
+        fi
+    done
+fi
 pkill -KILL -f '/data/oneos_bin/' 2>/dev/null || true
-HOST_SF_PID=$(awk '$1=="Name:" && $2=="surfaceflinger"{p=1} $1=="Pid:" && p{print $2; exit}' /proc/[0-9]*/status 2>/dev/null || true)
-for p in $(pidof surfaceflinger 2>/dev/null || true); do
-    ROOT_LINK=$(readlink "/proc/$p/root" 2>/dev/null || true)
-    if [ "$p" != "$HOST_SF_PID" ] && [ "$ROOT_LINK" != "/" ] && [ -n "$ROOT_LINK" ]; then
-        kill -KILL "$p" 2>/dev/null || true
-    fi
-done
+sleep 0.2
 rm -f "$BASE/run/watchdog.confirm" 2>/dev/null || true
 
 # 2. Unmount deepest-first every mount point strictly under /data/adb/oneos-mi
@@ -42,7 +47,7 @@ for m in $MOUNTS; do
     "$BB" umount "$m" 2>/dev/null || "$BB" umount -l "$m" 2>/dev/null || true
 done
 
-# 3. Detach tracked loop devices (both legacy guest.loop and guest.loops)
+# 3. Detach tracked AND any leaked loop devices strictly backed by /data/adb/oneos-mi/
 for lf in "$BASE/run/guest.loop" "$BASE/run/guest.loops"; do
     if [ -f "$lf" ]; then
         while read -r loopdev; do
@@ -50,6 +55,9 @@ for lf in "$BASE/run/guest.loop" "$BASE/run/guest.loops"; do
         done < "$lf"
         rm -f "$lf"
     fi
+done
+for loopdev in $("$BB" losetup -a 2>/dev/null | grep '/data/adb/oneos-mi/' | cut -d: -f1 || true); do
+    [ -n "$loopdev" ] && "$BB" losetup -d "$loopdev" 2>/dev/null || true
 done
 
 LEFT=$(awk -v p="$BASE" '$5 == p || index($5, p "/") == 1 {print $5}' /proc/self/mountinfo | wc -l)

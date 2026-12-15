@@ -94,6 +94,10 @@ set +e
             \"\$BB\" mount --bind \"\$ax\" \"\$ROOTFS/apex/\$ax_name\"
         fi
     done
+    # Mask vendorless NfcNciApex.apk strictly inside guest mount-ns so com.android.nfc never crash-loops RescueParty
+    if [ -d \"\$ROOTFS/apex/com.android.nfcservices/priv-app\" ]; then
+        \"\$BB\" mount -t tmpfs -o size=1M,mode=0755,ro tmpfs \"\$ROOTFS/apex/com.android.nfcservices/priv-app\" 2>/dev/null || true
+    fi
 
     # Bind /sys and /dev, shadow /sys/fs/bpf with a PRIVATE bpffs (cloned map schemas, never locks host maps!),
     # shadow /dev/binderfs with ISOLATED binderfs,
@@ -155,7 +159,8 @@ set +e
 
     # Prepare isolated guest /mnt, /data_mirror, /data/data, dalvik-cache, and /storage
     \"\$GBB\" mount -t tmpfs -o mode=0755 tmpfs /mnt 2>/dev/null || true
-    mkdir -p /mnt/user/0/emulated /mnt/installer/0/emulated /mnt/androidwritable/0/emulated /mnt/pass_through/0/emulated
+    mkdir -p /mnt/expand /mnt/asec /mnt/obb /mnt/runtime/default /mnt/runtime/read /mnt/runtime/write /mnt/runtime/full /mnt/user/0/emulated /mnt/installer/0/emulated /mnt/androidwritable/0/emulated /mnt/pass_through/0/emulated
+    chmod 0755 /mnt/expand 2>/dev/null || true
     \"\$GBB\" mount --make-shared /mnt 2>/dev/null || true
     mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/resource-cache /data/system /data/system_ce/0 /data/system_de/0 /data/misc/installd /data/misc/user/0 /data/misc/profiles/cur/0 /data/misc/profiles/ref /data/misc/prereboot /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 /data/app /data/app-private /data/app-ephemeral /data/app-asec /data/app-lib /data/app-staging /data/incremental /data/rollback /data/rollback-observer /data/media/0 /data/fonts/files /data/misc/apexdata/com.android.art/dalvik-cache /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata/com.android.permission
     \"\$GBB\" mount --bind /data/user/0 /data/data 2>/dev/null || true
@@ -364,33 +369,40 @@ set +e
             fi
         done
         if [ -n \"\$IPC_DIR\" ] && [ -d /data/oneos_ipc ]; then
-            echo '=== ERVINOS v2 ZERO-COPY 120Hz DMA-BUF & MULTI-TOUCH BRIDGE ACTIVE ==='
-            # Silence crash-looping vendorless BT/NFC packages strictly inside isolated guest
-            timeout 3 /system/bin/pm disable-user --user 0 com.android.bluetooth >/dev/null 2>&1 || true
-            timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
+            if ! kill -0 \$ZYG_PID 2>/dev/null; then
+                echo 'GUEST_BOOT_FAILED=zygote_exited_early'
+                touch /data/oneos_ipc/guest.failed
+            else
+                echo '=== ERVINOS v2 ZERO-COPY 120Hz DMA-BUF & MULTI-TOUCH BRIDGE ACTIVE ==='
+                # Keep Bluetooth enabled as a package (required by BluetoothManagerService) but OFF, and disable vendorless NFC
+                timeout 3 /system/bin/settings put global bluetooth_on 0 >/dev/null 2>&1 || true
+                timeout 3 /system/bin/settings put global ble_scan_always_enabled 0 >/dev/null 2>&1 || true
+                timeout 3 /system/bin/svc bluetooth disable >/dev/null 2>&1 || true
+                timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
 
-            # Launch native 120 Hz 10-finger Binder multi-touch injector (stays alive across Standby/Resume)
-            INJ_PID=""
-            if [ -x /data/oneos_bin/oneos-input-injector ]; then
-                /data/oneos_bin/oneos-input-injector --sock /data/oneos_ipc/touch.sock > /data/local/tmp/input_injector.log 2>&1 &
-                INJ_PID=\$!
-                sleep 0.3
-            fi
-
-            # Trigger one fresh frame so composer3 caches clientTarget DMA-BUF slots, then signal READY
-            timeout 2 /system/bin/input keyevent 224 >/dev/null 2>&1 || true
-            touch /data/oneos_ipc/guest.ready
-
-            # Zero-CPU idle wait loop (0% CPU! DMA-BUF frames flow directly via oneos-headless-composer3 -> frame.sock!)
-            while [ ! -f /data/oneos_ipc/guest.stop ] && kill -0 \$ZYG_PID 2>/dev/null; do
-                if [ -f /data/oneos_ipc/guest.nudge ]; then
-                    rm -f /data/oneos_ipc/guest.nudge 2>/dev/null || true
-                    timeout 2 /system/bin/input keyevent 224 >/dev/null 2>&1 || true
+                # Launch native 120 Hz 10-finger Binder multi-touch injector (stays alive across Standby/Resume)
+                INJ_PID=""
+                if [ -x /data/oneos_bin/oneos-input-injector ]; then
+                    /data/oneos_bin/oneos-input-injector --sock /data/oneos_ipc/touch.sock > /data/local/tmp/input_injector.log 2>&1 &
+                    INJ_PID=\$!
+                    sleep 0.3
                 fi
-                sleep 0.5
-            done
-            [ -n \"\$INJ_PID\" ] && kill -TERM \"\$INJ_PID\" 2>/dev/null || true
-            echo '=== ERVINOS v2 LIVE BRIDGE STOPPED CLEANLY ==='
+
+                # Trigger one fresh frame so composer3 caches clientTarget DMA-BUF slots, then signal READY
+                timeout 2 /system/bin/input keyevent 224 >/dev/null 2>&1 || true
+                touch /data/oneos_ipc/guest.ready
+
+                # Zero-CPU idle wait loop (0% CPU! DMA-BUF frames flow directly via oneos-headless-composer3 -> frame.sock!)
+                while [ ! -f /data/oneos_ipc/guest.stop ] && kill -0 \$ZYG_PID 2>/dev/null; do
+                    if [ -f /data/oneos_ipc/guest.nudge ]; then
+                        rm -f /data/oneos_ipc/guest.nudge 2>/dev/null || true
+                        timeout 2 /system/bin/input keyevent 224 >/dev/null 2>&1 || true
+                    fi
+                    sleep 0.5
+                done
+                [ -n \"\$INJ_PID\" ] && kill -TERM \"\$INJ_PID\" 2>/dev/null || true
+                echo '=== ERVINOS v2 LIVE BRIDGE STOPPED CLEANLY ==='
+            fi
         fi
 
         echo '=== AOSP 16 SF DUMP + VIRTUAL SCREENCAP PROBE ==='

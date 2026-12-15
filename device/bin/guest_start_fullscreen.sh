@@ -95,16 +95,21 @@ fi
 if [ "$WARM_RESUME" = "0" ]; then
     "$BB" umount "$IPC_DIR" 2>/dev/null || "$BB" umount -l "$IPC_DIR" 2>/dev/null || true
     "$BB" mount -t tmpfs -o size=32M,mode=0777 tmpfs "$IPC_DIR"
-    rm -f "$RUN_DIR/watchdog.confirm" "$IPC_DIR/guest.ready" "$IPC_DIR/guest.stop" "$IPC_DIR/frame.sock" "$IPC_DIR/touch.sock"
+    rm -f "$RUN_DIR/watchdog.confirm" "$IPC_DIR/guest.ready" "$IPC_DIR/guest.failed" "$IPC_DIR/guest.stop" "$IPC_DIR/frame.sock" "$IPC_DIR/touch.sock"
 
     echo "[$(date '+%F %T')] ErvinOS v2: Booting isolated $GUEST @ ${REFRESH_HZ}Hz (HyperOS 3 stays untouched)..." | tee "$LOG"
     ONEOS_GUEST="$GUEST" ONEOS_IPC_DIR="$IPC_DIR" ONEOS_REFRESH_HZ="$REFRESH_HZ" \
-        /system/bin/sh "$BASE/bin/guest_start_virtual.sh" >> "$LOG" 2>&1 &
+        "$BB" setsid /system/bin/sh "$BASE/bin/guest_start_virtual.sh" </dev/null >> "$LOG" 2>&1 &
     GUEST_PID=$!
     echo "$GUEST_PID" > "$RUN_DIR/guest.pid"
 
     waited=0
     while [ "$waited" -lt "$BOOT_WAIT" ]; do
+        if [ -f "$IPC_DIR/guest.failed" ]; then
+            echo "[$(date '+%F %T')] ERROR: Guest container reported boot failure (${waited}s)" | tee -a "$LOG"
+            STANDBY=0
+            exit 2
+        fi
         if [ -f "$IPC_DIR/guest.ready" ]; then
             echo "[$(date '+%F %T')] Guest $GUEST READY after ${waited}s — activating 120Hz Zero-Copy Fullscreen!" | tee -a "$LOG"
             break
@@ -131,7 +136,7 @@ TRIGGER_SCRIPT="$BASE/bin/guest_stop.sh"
 
 echo "[$(date '+%F %T')] Arming dual watchdog (timeout=${TIMEOUT}s, Vol+&Vol-=${HOLD_MS}ms, standby=${STANDBY})" | tee -a "$LOG"
 "$BASE/bin/oneos-watchdog" --timeout "$TIMEOUT" --hold-ms "$HOLD_MS" \
-    --confirm-file "$RUN_DIR/watchdog.confirm" --target-pid "$$" \
+    --confirm-file "$RUN_DIR/watchdog.confirm" \
     --on-trigger "$TRIGGER_SCRIPT" >> "$LOG" 2>&1 &
 WD_PID=$!
 
