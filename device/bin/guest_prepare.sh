@@ -60,20 +60,42 @@ if ! awk -v p="$ROOTFS" '$5 == p' /proc/self/mountinfo | grep -q .; then
     mount_ro_img "$IMG" "$ROOTFS"
 fi
 
-# Extract & mount required AOSP 16 APEX payloads (.apex or compressed .capex)
-for apex_name in com.android.i18n com.android.nfcservices com.android.tethering com.android.permission com.android.cellbroadcast com.android.mediaprovider com.android.extservices com.android.wifi com.android.bt; do
-    _apex_file="$ROOTFS/system/apex/${apex_name}.apex"
-    _capex_file="$ROOTFS/system/apex/${apex_name}.capex"
+# Detect guest Android SDK level to support both SDK 36 (AOSP 16 / OxygenOS 16)
+# and SDK 37+ (PixelOS 17 / LineageOS 24 / ColorOS 17 / One UI 9.5 / Nothing OS 5 / Evolution X 17)
+GUEST_SDK=$(grep -m1 '^ro\.build\.version\.sdk=' "$ROOTFS/system/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 36)
+echo "GUEST_SDK=${GUEST_SDK:-36}"
+
+APEX_LIST="i18n nfcservices tethering permission cellbroadcast mediaprovider extservices wifi bt"
+if [ "${GUEST_SDK:-36}" -ge 37 ] 2>/dev/null; then
+    APEX_LIST="art runtime sdkext conscrypt $APEX_LIST adservices appsearch configinfrastructure healthfitness ondevicepersonalization rkpd crashrecovery"
+fi
+
+# Extract & mount required guest APEX payloads (.apex, .capex, or Google-signed com.google.android.* variants)
+for short_name in $APEX_LIST; do
+    apex_name="com.android.${short_name}"
+    _src=""
+    _is_capex=0
+    for prefix in "com.android.${short_name}" "com.google.android.${short_name}"; do
+        if [ -f "$ROOTFS/system/apex/${prefix}.apex" ]; then
+            _src="$ROOTFS/system/apex/${prefix}.apex"
+            _is_capex=0
+            break
+        elif [ -f "$ROOTFS/system/apex/${prefix}.capex" ]; then
+            _src="$ROOTFS/system/apex/${prefix}.capex"
+            _is_capex=1
+            break
+        fi
+    done
     _payload="$GAPEX/${apex_name}.payload.img"
     _mnt="$GAPEX/${apex_name}"
-    if [ -f "$_apex_file" ] || [ -f "$_capex_file" ]; then
+    if [ -n "$_src" ]; then
         mkdir -p "$_mnt"
         if [ ! -f "$_payload" ]; then
-            echo "Extracting APEX payload: $apex_name"
-            if [ -f "$_apex_file" ]; then
-                "$BB" unzip -p "$_apex_file" apex_payload.img > "$_payload.tmp"
+            echo "Extracting APEX payload: $apex_name (from $(basename "$_src"))"
+            if [ "$_is_capex" = "0" ]; then
+                "$BB" unzip -p "$_src" apex_payload.img > "$_payload.tmp"
             else
-                "$BB" unzip -p "$_capex_file" original_apex > "$_payload.orig.apex"
+                "$BB" unzip -p "$_src" original_apex > "$_payload.orig.apex"
                 "$BB" unzip -p "$_payload.orig.apex" apex_payload.img > "$_payload.tmp"
                 rm -f "$_payload.orig.apex"
             fi

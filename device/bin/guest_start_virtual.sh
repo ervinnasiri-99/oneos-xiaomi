@@ -308,6 +308,9 @@ set +e
 
     # Label isolated guest /data and /dev/socket for SELinux Enforcing (host untouched!)
     chcon -R u:object_r:system_data_file:s0 /data 2>/dev/null || true
+    # Keep isolated /data/media world-writable + media_rw_data_file so Camera2 & apps write to /storage/emulated/0
+    chmod -R 0777 /data/media 2>/dev/null || true
+    chcon -R u:object_r:media_rw_data_file:s0 /data/media 2>/dev/null || true
     chcon u:object_r:socket_device:s0 /dev/socket 2>/dev/null || true
     chown 1000:1000 /data/system /data/system_ce /data/system_ce/0 /data/system_de /data/system_de/0 /data/misc /data/misc_ce /data/misc_ce/0 /data/misc_de /data/misc_de/0 /data/user /data/user/0 /data/user_de /data/user_de/0 /data/app /data/fonts /data/fonts/files /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata /data/misc_ce/0/apexdata/com.android.permission 2>/dev/null || true
     chmod 0775 /data/system /data/system_ce /data/system_ce/0 /data/system_de /data/system_de/0 /data/misc /data/misc_ce /data/misc_ce/0 /data/misc_de /data/misc_de/0 /data/user /data/user/0 /data/user_de /data/user_de/0 /data/app /data/fonts /data/fonts/files /data/misc/apexdata /data/misc/apexdata/com.android.tethering /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata /data/misc_ce/0/apexdata/com.android.permission 2>/dev/null || true
@@ -433,6 +436,14 @@ set +e
                 timeout 3 /system/bin/settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
                 timeout 3 /system/bin/svc bluetooth disable >/dev/null 2>&1 || true
                 timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
+                # Ensure Camera2 has storage + camera permissions & writable /storage/emulated/0/DCIM/Camera
+                chmod -R 0777 /data/media /storage/emulated/0 2>/dev/null || true
+                chcon -R u:object_r:media_rw_data_file:s0 /data/media 2>/dev/null || true
+                for cperm in android.permission.CAMERA android.permission.RECORD_AUDIO android.permission.READ_MEDIA_IMAGES android.permission.READ_MEDIA_VIDEO android.permission.WRITE_EXTERNAL_STORAGE android.permission.READ_EXTERNAL_STORAGE; do
+                    timeout 2 /system/bin/pm grant com.android.camera2 "\$cperm" >/dev/null 2>&1 || true
+                done
+                timeout 2 /system/bin/appops set com.android.camera2 LEGACY_STORAGE allow >/dev/null 2>&1 || true
+                timeout 2 /system/bin/appops set com.android.camera2 MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true
 
                 # Launch isolated guest Wi-Fi NetworkAgent so apps see validated online Wi-Fi
                 NETAG_PID=""

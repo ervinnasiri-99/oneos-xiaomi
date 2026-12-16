@@ -105,35 +105,28 @@ object RootShell {
     }
 
     private fun defaultProfiles(installed: Set<String>): List<GuestProfile> {
+        fun item(id: String, title: String, subtitle: String, tag: String) = GuestProfile(
+            id = id,
+            title = title,
+            subtitle = subtitle,
+            installed = installed.contains(id),
+            badge = if (installed.contains(id)) "Kurulu" else tag,
+        )
         val known = listOf(
-            GuestProfile(
-                id = "aosp16-bp2a",
-                title = "AOSP 16 (BP2A)",
-                subtitle = "Saf Android 16 • 120 Hz EGL + Camera2 + Wi-Fi",
-                installed = installed.contains("aosp16-bp2a"),
-                badge = if (installed.contains("aosp16-bp2a")) "Kurulu • Stabil" else "İmaj Yok",
-            ),
-            GuestProfile(
-                id = "pixelos16",
-                title = "PixelOS 16 / GApps",
-                subtitle = "Google Play Store + Pixel Launcher deneyimi",
-                installed = installed.contains("pixelos16"),
-                badge = if (installed.contains("pixelos16")) "Kurulu" else "Faz 3B",
-            ),
-            GuestProfile(
-                id = "coloros15",
-                title = "ColorOS 15",
-                subtitle = "OPPO/OnePlus OEM Framework Profili",
-                installed = installed.contains("coloros15"),
-                badge = if (installed.contains("coloros15")) "Kurulu" else "Faz 3B",
-            ),
-            GuestProfile(
-                id = "oneui7",
-                title = "One UI 7",
-                subtitle = "Samsung Framework & VINTF Shim Profili",
-                installed = installed.contains("oneui7"),
-                badge = if (installed.contains("oneui7")) "Kurulu" else "Faz 3B",
-            ),
+            item("aosp16-bp2a", "AOSP 16 (BP2A)", "Saf Android 16 • 120 Hz EGL + Camera2 + Wi-Fi", "SDK 36"),
+            item("oxygenos16", "OxygenOS 16", "OnePlus CPH2745 (BP2A) • Host ile 1:1 SDK 36", "SDK 36 • 6.2 GB"),
+            item("lineageos24", "LineageOS 24", "OnePlus 15 • En hafif SDK 37 AOSP ROM", "SDK 37 • 1.1 GB"),
+            item("pixelos17", "PixelOS 17", "POCO F7 • GApps + Pixel Launcher deneyimi", "SDK 37 • 2.6 GB"),
+            item("evox17", "Evolution X 17", "Redmi Note 13 Pro • GApps + Özelleştirme", "SDK 37 • 3.2 GB"),
+            item("infinityx41", "Infinity-X 4.1", "Find X9 Ultra • Custom AOSP + GApps", "SDK 37 • 3.3 GB"),
+            item("pixel11pro", "Pixel 11 Pro (kodiak)", "Resmi Google Pixel sistem imajı", "SDK 37 • 3.3 GB"),
+            item("pixel9proxl", "Pixel 9 Pro XL (komodo)", "Resmi Google Pixel 9 Pro XL imajı", "SDK 37 • 2.9 GB"),
+            item("nothingos5", "Nothing OS 5.0", "Nothing Metroid / A-Series • Safa yakın OEM", "SDK 37 • 3.1 GB"),
+            item("coloros17", "ColorOS 17", "OPPO Find X9 Ultra / Find N6 Global", "SDK 37 • 7.1 GB"),
+            item("oneui95", "One UI 9.5 Beta 2", "Samsung Galaxy S26 Ultra sistem imajı", "SDK 37 • 7.9 GB"),
+            item("originos7", "OriginOS 7", "vivo PD2609MA sistem imajı", "SDK 37 • 8.5 GB"),
+            item("hyperos4", "HyperOS 4 Global", "Xiaomi HyperOS 4 Global / 18 Fold", "SDK 37 • 5.6 GB"),
+            item("android18", "Android 18 DP21", "Google Android 18 Developer Preview GSI", "DP21 • 2.1 GB"),
         )
         val knownIds = known.map { it.id }.toSet()
         val extras = installed.filterNot { it in knownIds }.map { id ->

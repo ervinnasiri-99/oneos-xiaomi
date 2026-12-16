@@ -15,6 +15,10 @@
 #endif
 #include "oneos_touch_proto.h"
 
+#include <android/binder_ibinder.h>
+#include <android/binder_parcel.h>
+#include <android/binder_status.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -50,6 +54,47 @@ static int64_t now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+/* Keep host HyperOS 3 screen awake while user actively touches ErvinOS (never mutates user timeout!) */
+typedef AIBinder *(*fn_check_service)(const char *instance);
+static AIBinder *g_power_svc = NULL;
+static AIBinder_Class *g_power_cls = NULL;
+static int64_t g_last_power_poke_ms = 0;
+
+static void *pwr_onCreate(void *a) { return a; }
+static void pwr_onDestroy(void *u) { (void)u; }
+static binder_status_t pwr_onTransact(AIBinder *b, transaction_code_t c, const AParcel *i, AParcel *o) {
+    (void)b; (void)c; (void)i; (void)o; return STATUS_UNKNOWN_TRANSACTION;
+}
+
+static void init_host_power_poke(void) {
+    void *h = dlopen("libbinder_ndk.so", RTLD_NOW);
+    if (!h) return;
+    fn_check_service check_svc = (fn_check_service)dlsym(h, "AServiceManager_checkService");
+    if (!check_svc) return;
+    g_power_cls = AIBinder_Class_define("android.os.IPowerManager", pwr_onCreate, pwr_onDestroy, pwr_onTransact);
+    g_power_svc = check_svc("power");
+    if (g_power_svc && g_power_cls) {
+        AIBinder_associateClass(g_power_svc, g_power_cls);
+    }
+}
+
+static void poke_host_user_activity(bool force) {
+    if (!g_power_svc) return;
+    int64_t now_ms = now_ns() / 1000000LL;
+    if (!force && (now_ms - g_last_power_poke_ms) < 2000LL) return;
+    g_last_power_poke_ms = now_ms;
+    AParcel *in = NULL, *out = NULL;
+    if (AIBinder_prepareTransaction(g_power_svc, &in) == STATUS_OK && in) {
+        /* Android 16 IPowerManager.userActivity(int displayId, long eventTime, int event, int flags) = tx 15 */
+        AParcel_writeInt32(in, 0);      /* DEFAULT_DISPLAY */
+        AParcel_writeInt64(in, now_ms); /* uptimeMillis */
+        AParcel_writeInt32(in, 2);      /* USER_ACTIVITY_EVENT_TOUCH */
+        AParcel_writeInt32(in, 0);      /* flags */
+        (void)AIBinder_transact(g_power_svc, 15, &in, &out, 0);
+        if (out) AParcel_delete(out);
+    }
+}
+
 static bool is_touchscreen(int fd) {
     unsigned long evbits[NBITS(EV_MAX)] = {0};
     unsigned long absbits[NBITS(ABS_MAX)] = {0};
@@ -83,6 +128,7 @@ static int connect_touch_sock(const char *path) {
 }
 
 static void send_mt_packet(int *sock_fd, const char *sock_path, const OneosTouchPacket *pkt) {
+    poke_host_user_activity(false);
     if (*sock_fd < 0) {
         *sock_fd = connect_touch_sock(sock_path);
     }
@@ -181,6 +227,8 @@ int main(int argc, char **argv) {
     }
     printf("TOUCH_GRABBED=1\n");
     fflush(stdout);
+    init_host_power_poke();
+    poke_host_user_activity(true);
 
     int sock_fd = connect_touch_sock(out_sock);
     MtSlot slots[ONEOS_MAX_POINTERS];
