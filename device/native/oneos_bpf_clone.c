@@ -128,7 +128,7 @@ static int do_dump(const char *src_root) {
     return 0;
 }
 
-static int do_apply(const char *src_root) {
+static int do_apply(const char *src_root, int a17_compat) {
     char line[1024];
     int ok = 0, skip = 0;
     while (fgets(line, sizeof(line), stdin) != NULL) {
@@ -144,6 +144,9 @@ static int do_apply(const char *src_root) {
             if (sscanf(line + 2, "%u %u %u %u %u %511s", &type, &ks, &vs, &me, &flags, rel) != 6) {
                 skip++;
                 continue;
+            }
+            if (a17_compat && strcmp(rel, "netd_shared/map_netd_ingress_discard_map") == 0 && vs == 4) {
+                vs = 8; /* Android 17 IngressDiscardValue = { uint32_t iif1, iif2 } = 8 bytes */
             }
             union bpf_attr attr;
             memset(&attr, 0, sizeof(attr));
@@ -192,6 +195,44 @@ static int do_apply(const char *src_root) {
             if (rc == 0) ok++; else skip++;
         }
     }
+
+    /* Ensure Android 17 (SDK 37+) netd_shared BPF maps exist inside the private guest bpffs
+     * (host bpffs is 100% untouched; needed when host tethering module schema differs from guest). */
+    static const struct {
+        const char *rel;
+        uint32_t type;
+        uint32_t ks;
+        uint32_t vs;
+        uint32_t me;
+    } kA17ExtraMaps[] = {
+        { "netd_shared/map_netd_uid_permission_map",                  BPF_MAP_TYPE_HASH,  4, 1, 5000 },
+        { "netd_shared/map_netd_local_net_blocked_uid_map",           BPF_MAP_TYPE_HASH,  4, 1, 1000 },
+        { "netd_shared/map_netd_l4s_accecn_enabled_map",              BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { "netd_shared/map_netd_local_net_note_op_enabled_map",       BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { "netd_shared/map_netd_loopback_access_metrics_enabled_map", BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { "netd_shared/map_netd_loopback_checks_enabled_map",         BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { "netd_shared/map_netd_permission_propagation_enabled_map",  BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { "netd_shared/map_netd_uid_migration_enabled_map",           BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { "netd_shared/map_netd_loopback_access_ringbuf",             27 /* BPF_MAP_TYPE_RINGBUF */, 0, 0, 4096 },
+    };
+    struct stat est;
+    for (size_t i = 0; i < sizeof(kA17ExtraMaps) / sizeof(kA17ExtraMaps[0]); i++) {
+        if (stat(kA17ExtraMaps[i].rel, &est) == 0) continue;
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_type    = kA17ExtraMaps[i].type;
+        attr.key_size    = kA17ExtraMaps[i].ks;
+        attr.value_size  = kA17ExtraMaps[i].vs;
+        attr.max_entries = kA17ExtraMaps[i].me;
+        int fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof(attr));
+        if (fd < 0) continue;
+        memset(&attr, 0, sizeof(attr));
+        attr.pathname = (uint64_t)(uintptr_t)kA17ExtraMaps[i].rel;
+        attr.bpf_fd   = (uint32_t)fd;
+        if (sys_bpf(BPF_OBJ_PIN, &attr, sizeof(attr)) == 0) ok++;
+        close(fd);
+    }
+
     fprintf(stderr, "oneos-bpf-clone: applied=%d skipped=%d\n", ok, skip);
     return 0;
 }
@@ -217,7 +258,18 @@ static void fixattrs_dir(const char *src_root, const char *dst_root, const char 
         char spath[768], dpath[768];
         snprintf(spath, sizeof(spath), "%s/%s", sdir, de->d_name);
         snprintf(dpath, sizeof(dpath), "%s/%s", ddir, de->d_name);
-        copy_attrs(spath, dpath);
+        struct stat sst;
+        if (stat(spath, &sst) == 0) {
+            copy_attrs(spath, dpath);
+        } else {
+            char fallback[768];
+            snprintf(fallback, sizeof(fallback), "%s/map_netd_uid_owner_map", sdir);
+            if (stat(fallback, &sst) == 0) {
+                copy_attrs(fallback, dpath);
+            } else {
+                copy_attrs(sdir, dpath);
+            }
+        }
     }
     closedir(dp);
 }
@@ -234,7 +286,10 @@ int main(int argc, char **argv) {
         return do_dump(argv[2]);
     }
     if (argc == 3 && strcmp(argv[1], "--apply") == 0) {
-        return do_apply(argv[2]);
+        return do_apply(argv[2], 0);
+    }
+    if (argc == 4 && strcmp(argv[1], "--apply") == 0 && strcmp(argv[3], "--a17") == 0) {
+        return do_apply(argv[2], 1);
     }
     if (argc == 4 && strcmp(argv[1], "--fixattrs") == 0) {
         return do_fixattrs(argv[2], argv[3]);

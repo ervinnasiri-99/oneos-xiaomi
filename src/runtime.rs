@@ -82,6 +82,7 @@ pub fn deploy_runtime(adb: &AdbClient, repo_dir: &Path) -> Result<()> {
         "oneos-camera-bridge",
         "oneos-camera-provider",
         "oneos-audio-sink",
+        "oneos-prop-patch",
         "oneos-net-agent.dex",
     ] {
         let local_bin = repo_dir

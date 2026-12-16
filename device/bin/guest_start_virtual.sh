@@ -58,6 +58,12 @@ chown 1000:1000 "$CGDIR" "$CGDIR/system" "$CGDIR/apps" 2>/dev/null || true
 chmod 0775 "$CGDIR" "$CGDIR/system" "$CGDIR/apps" 2>/dev/null || true
 echo "$CGDIR" > "$BASE/run/guest.cgroup"
 
+# Detect guest SDK & release level (36 = AOSP 16 / OxygenOS 16; 37+ = PixelOS 17 / ColorOS 17 / One UI 9.5)
+GUEST_SDK=$(grep -m1 '^ro\.build\.version\.sdk=' "$ROOTFS/system/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 36)
+GUEST_REL=$(grep -m1 '^ro\.build\.version\.release=' "$ROOTFS/system/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 16)
+[ -n "$GUEST_SDK" ] || GUEST_SDK=36
+[ -n "$GUEST_REL" ] || GUEST_REL=16
+
 set +e
 "$BB" unshare -m /system/bin/sh -c "
     set -eu
@@ -68,6 +74,9 @@ set +e
     IPC_DIR='$IPC_DIR'
     FRP_LOOP='$FRP_LOOP'
     CGDIR='$CGDIR'
+    GUEST_SDK='$GUEST_SDK'
+    GUEST_REL='$GUEST_REL'
+    BASE='$BASE'
 
     # Move ONLY this isolated container shell and all future guest descendants into oneos_guest cgroup
     if [ -w \"\$CGDIR/cgroup.procs\" ]; then
@@ -96,7 +105,7 @@ set +e
     for ax in '$GDIR/apex'/com.android.*; do
         [ -d \"\$ax\" ] || continue
         ax_name=\$(basename \"\$ax\")
-        if [ \"\$ax_name\" = 'com.android.tethering' ] && [ -d \"\$ROOTFS/apex/com.android.tethering/priv-app\" ] && [ -d \"\$ax/priv-app\" ]; then
+        if [ \"\$ax_name\" = 'com.android.tethering' ] && [ \"\$GUEST_SDK\" -le 36 ] && [ -d \"\$ROOTFS/apex/com.android.tethering/priv-app\" ] && [ -d \"\$ax/priv-app\" ]; then
             # Keep host tethering javalib/lib64 AND host ServiceConnectivityResources* (matches host Mainline APEX R.string IDs & BPF maps!),
             # and overlay ONLY AOSP Tethering APK + etc (matches AOSP NetworkStack signature + privapp allowlist!)
             \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/apex/com.android.tethering/priv-app\"
@@ -118,6 +127,10 @@ set +e
         else
             mkdir -p \"\$ROOTFS/apex/\$ax_name\"
             \"\$BB\" mount --bind \"\$ax\" \"\$ROOTFS/apex/\$ax_name\"
+            if [ \"\$ax_name\" = 'com.android.tethering' ]; then
+                [ -f \"\$ax/bin/for-system/clatd\" ] && chcon u:object_r:clatd_exec:s0 \"\$ax/bin/for-system/clatd\" 2>/dev/null || true
+                [ -f \"\$ax/bin/netbpfload\" ] && chcon u:object_r:bpfloader_exec:s0 \"\$ax/bin/netbpfload\" 2>/dev/null || true
+            fi
         fi
     done
     # Mask vendorless NfcNciApex.apk strictly inside guest mount-ns so com.android.nfc never crash-loops RescueParty
@@ -136,11 +149,46 @@ set +e
     if \"\$BB\" mount -t bpf bpffs \"\$ROOTFS/sys/fs/bpf\" 2>/dev/null; then
         if [ -x \"\$GDATA/oneos_bin/oneos-bpf-clone\" ]; then
             chcon u:object_r:bpfloader_exec:s0 \"\$GDATA/oneos_bin/oneos-bpf-clone\" 2>/dev/null || true
-            \"\$GDATA/oneos_bin/oneos-bpf-clone\" --dump /sys/fs/bpf | (cd \"\$ROOTFS/sys/fs/bpf\" && /system/bin/runcon u:r:bpfloader:s0 \"\$GDATA/oneos_bin/oneos-bpf-clone\" --apply /sys/fs/bpf) || true
+            _BPF_EXTRA=\"\"
+            [ \"\$GUEST_SDK\" -ge 37 ] 2>/dev/null && _BPF_EXTRA=\"--a17\"
+            \"\$GDATA/oneos_bin/oneos-bpf-clone\" --dump /sys/fs/bpf | (cd \"\$ROOTFS/sys/fs/bpf\" && /system/bin/runcon u:r:bpfloader:s0 \"\$GDATA/oneos_bin/oneos-bpf-clone\" --apply /sys/fs/bpf \$_BPF_EXTRA) || true
             \"\$GDATA/oneos_bin/oneos-bpf-clone\" --fixattrs /sys/fs/bpf \"\$ROOTFS/sys/fs/bpf\" || true
         fi
     fi
     \"\$BB\" mount --rbind /dev \"\$ROOTFS/dev\"
+    # Private guest /dev/__properties__ SDK overlay (100% isolated inside guest mount-ns; host UNTOUCHED!):
+    # When guest ROM SDK differs from host (e.g. Android 17 SDK 37 on Android 16 host), bind-mount private
+    # patched copies of build_prop & default_prop so derive_classpath, PackageManagerService, and apps
+    # natively see the guest ROM's true SDK & release version!
+    if [ \"\$GUEST_SDK\" != '36' ] && [ -x \"\$BASE/bin/oneos-prop-patch\" ] && [ -d \"\$ROOTFS/dev/__properties__\" ]; then
+        mkdir -p \"\$GDATA/oneos_props\"
+        for _pf in u:object_r:build_prop:s0 u:object_r:default_prop:s0; do
+            if [ -f \"/dev/__properties__/\$_pf\" ]; then
+                cp -f \"/dev/__properties__/\$_pf\" \"\$GDATA/oneos_props/\$_pf\"
+                chmod 0644 \"\$GDATA/oneos_props/\$_pf\"
+                \"\$BASE/bin/oneos-prop-patch\" \"\$GDATA/oneos_props/\$_pf\" \
+                    \"ro.build.version.sdk=\$GUEST_SDK\" \
+                    \"ro.build.version.sdk_full=\${GUEST_SDK}.0\" \
+                    \"ro.build.version.release=\$GUEST_REL\" \
+                    \"ro.build.version.release_or_codename=\$GUEST_REL\" \
+                    \"ro.build.version.release_or_preview_display=\$GUEST_REL\" \
+                    \"ro.system.build.version.sdk=\$GUEST_SDK\" \
+                    \"ro.system.build.version.sdk_full=\${GUEST_SDK}.0\" \
+                    \"ro.system.build.version.release=\$GUEST_REL\" \
+                    \"ro.system.build.version.release_or_codename=\$GUEST_REL\" \
+                    \"ro.product.build.version.sdk=\$GUEST_SDK\" \
+                    \"ro.product.build.version.sdk_full=\${GUEST_SDK}.0\" \
+                    \"ro.product.build.version.release=\$GUEST_REL\" \
+                    \"ro.product.build.version.release_or_codename=\$GUEST_REL\" \
+                    \"ro.system_ext.build.version.sdk=\$GUEST_SDK\" \
+                    \"ro.system_ext.build.version.sdk_full=\${GUEST_SDK}.0\" || true
+                chmod 0444 \"\$GDATA/oneos_props/\$_pf\"
+                chcon \"\$_pf\" \"\$GDATA/oneos_props/\$_pf\" 2>/dev/null || true
+                \"\$BB\" mount --bind \"\$GDATA/oneos_props/\$_pf\" \"\$ROOTFS/dev/__properties__/\$_pf\" 2>/dev/null || true
+            fi
+        done
+        echo \"PRIVATE_GUEST_PROPS=OK sdk=\$GUEST_SDK rel=\$GUEST_REL\"
+    fi
     # Zero-brick block isolation: hide all host /dev/block/* and expose ONLY the isolated loop-backed fake FRP file
     if [ -d \"\$ROOTFS/dev/block\" ]; then
         \"\$BB\" mount -t tmpfs -o size=2M,mode=0755 tmpfs \"\$ROOTFS/dev/block\" 2>/dev/null || true
@@ -179,6 +227,39 @@ set +e
         \"\$BB\" mount --bind \"\$GDATA/preloaded-classes.clean\" \"\$ROOTFS/system/etc/preloaded-classes\"
     fi
 
+    # Universal guest SELinux service_contexts sanitizer (100% isolated inside guest mount-ns; host UNTOUCHED!):
+    # Maps any new Android 17/18 or OEM service types (not present in host kernel SELinux policy)
+    # to u:object_r:activity_service:s0 so guest servicemanager allows system_server addService under SELinux Enforcing!
+    mkdir -p \"\$GDATA/oneos_se\"
+    _HOST_CTX_FILE=\"\$GDATA/oneos_se/host_valid_ctx.txt\"
+    cat /system/etc/selinux/plat_service_contexts \
+        /system_ext/etc/selinux/system_ext_service_contexts \
+        /product/etc/selinux/product_service_contexts \
+        /vendor/etc/selinux/vendor_service_contexts 2>/dev/null | \
+        \"\$BB\" awk 'NF >= 2 && \$1 !~ /^#/ { print \$2 }' | \"\$BB\" sort -u > \"\$_HOST_CTX_FILE\"
+    _REMAP_CNT=0
+    for _rel in system/etc/selinux/plat_service_contexts system/system_ext/etc/selinux/system_ext_service_contexts system/product/etc/selinux/product_service_contexts; do
+        _gfile=\"\$ROOTFS/\$_rel\"
+        [ -f \"\$_gfile\" ] || continue
+        _out=\"\$GDATA/oneos_se/\$(basename \"\$_rel\")\"
+        \"\$BB\" awk '
+            NR == FNR { valid[\$1] = 1; next }
+            /^#/ || NF < 2 { print; next }
+            {
+                if (\$2 in valid) {
+                    print
+                } else {
+                    print \$1 \" u:object_r:activity_service:s0\"
+                }
+            }
+        ' \"\$_HOST_CTX_FILE\" \"\$_gfile\" > \"\$_out\"
+        chmod 0644 \"\$_out\" 2>/dev/null || true
+        chcon u:object_r:service_contexts_file:s0 \"\$_out\" 2>/dev/null || true
+        \"\$BB\" mount --bind \"\$_out\" \"\$_gfile\" 2>/dev/null || true
+        _REMAP_CNT=\$((_REMAP_CNT + 1))
+    done
+    echo \"GUEST_SE_SERVICE_CONTEXTS_SANITIZED files=\$_REMAP_CNT\"
+
     # Pivot into AOSP 16 rootfs and detach host root completely
     cd \"\$ROOTFS\"
     \"\$BB\" pivot_root . postinstall
@@ -193,7 +274,16 @@ set +e
     mkdir -p /mnt/expand /mnt/asec /mnt/obb /mnt/runtime/default /mnt/runtime/read /mnt/runtime/write /mnt/runtime/full /mnt/user/0/emulated /mnt/installer/0/emulated /mnt/androidwritable/0/emulated /mnt/pass_through/0/emulated
     chmod 0755 /mnt/expand 2>/dev/null || true
     \"\$GBB\" mount --make-shared /mnt 2>/dev/null || true
-    mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/resource-cache /data/system /data/system_ce/0 /data/system_de/0 /data/misc/installd /data/misc/user/0 /data/misc/profiles/cur/0 /data/misc/profiles/ref /data/misc/prereboot /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 /data/app /data/app-private /data/app-ephemeral /data/app-asec /data/app-lib /data/app-staging /data/incremental /data/rollback /data/rollback-observer /data/media/0 /data/fonts/files /data/misc/apexdata/com.android.art/dalvik-cache /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata/com.android.permission
+    mkdir -p /data/data /data/user/0 /data/user_de/0 /data/dalvik-cache/arm64 /data/resource-cache /data/system /data/system_ce/0 /data/system_de/0 /data/misc/installd /data/misc/adb /data/misc/keychain /data/misc/keystore /data/misc/wifi /data/misc/bluedroid /data/misc/gatekeeper /data/misc/user/0 /data/misc/profiles/cur/0 /data/misc/profiles/ref /data/misc/prereboot /data/misc_ce/0 /data/misc_de/0 /data/vendor_ce/0 /data/vendor_de/0 /data/app /data/app-private /data/app-ephemeral /data/app-asec /data/app-lib /data/app-staging /data/incremental /data/rollback /data/rollback-observer /data/media/0 /data/fonts/files /data/misc/apexdata/com.android.art/dalvik-cache /data/misc/apexdata/com.android.tethering/netstats /data/misc/apexdata/com.android.permission /data/misc/apexdata/com.android.wifi /data/misc/apexdata/com.android.bt /data/misc/apexdata/com.android.scheduling /data/misc/apexdata/com.android.statsd /data/misc_de/0/apexdata/com.android.permission /data/misc_ce/0/apexdata/com.android.permission
+    chown 1000:2000 /data/misc/adb 2>/dev/null || true
+    chmod 2750 /data/misc/adb 2>/dev/null || true
+    chcon u:object_r:adb_keys_file:s0 /data/misc/adb 2>/dev/null || true
+    chown 1000:1000 /data/misc/keychain /data/misc/gatekeeper 2>/dev/null || true
+    chcon u:object_r:keychain_data_file:s0 /data/misc/keychain 2>/dev/null || true
+    chcon u:object_r:gatekeeper_data_file:s0 /data/misc/gatekeeper 2>/dev/null || true
+    chcon u:object_r:keystore_data_file:s0 /data/misc/keystore 2>/dev/null || true
+    chcon u:object_r:wifi_data_file:s0 /data/misc/wifi 2>/dev/null || true
+    chcon u:object_r:bluetooth_data_file:s0 /data/misc/bluedroid 2>/dev/null || true
     \"\$GBB\" mount --bind /data/user/0 /data/data 2>/dev/null || true
     \"\$GBB\" mount -t tmpfs tmpfs /data_mirror 2>/dev/null || true
     mkdir -p /data_mirror/data_ce/null/0 /data_mirror/data_de/null/0 /data_mirror/misc_ce/null/0 /data_mirror/misc_de/null/0 /data_mirror/misc_ce/0 /data_mirror/misc_de/0 /data_mirror/cur_profiles /data_mirror/ref_profiles
@@ -218,6 +308,25 @@ set +e
 
     export PATH=/system/bin:/system/xbin
     export TMPDIR=/data/local/tmp
+
+    # Initialize isolated guest /metadata/aconfig feature flags (0% host touch; critical for Android 17+ SDK 37!)
+    if [ -d /metadata ] || mkdir -p /metadata 2>/dev/null; then
+        \"\$GBB\" mount -t tmpfs -o size=16M,mode=0755 tmpfs /metadata 2>/dev/null || true
+        mkdir -p /metadata/aconfig/flags /metadata/aconfig/maps /metadata/aconfig/boot
+        chown -R 0:1000 /metadata/aconfig 2>/dev/null || true
+        chmod 0775 /metadata/aconfig /metadata/aconfig/maps /metadata/aconfig/boot 2>/dev/null || true
+        chmod 0770 /metadata/aconfig/flags 2>/dev/null || true
+        if [ -x /system/bin/aconfigd-system ]; then
+            timeout 5 /system/bin/aconfigd-system platform-init > /data/local/tmp/aconfig.log 2>&1 || true
+        fi
+        if [ -x /apex/com.android.configinfrastructure/bin/aconfigd-mainline ]; then
+            timeout 5 /apex/com.android.configinfrastructure/bin/aconfigd-mainline --mainline-init >> /data/local/tmp/aconfig.log 2>&1 || \
+            timeout 5 /apex/com.android.configinfrastructure/bin/aconfigd-mainline mainline-init >> /data/local/tmp/aconfig.log 2>&1 || true
+        fi
+        chmod -R a+rX /metadata/aconfig/maps /metadata/aconfig/boot 2>/dev/null || true
+        chcon -R u:object_r:aconfig_storage_metadata_file:s0 /metadata/aconfig 2>/dev/null || true
+        echo \"GUEST_ACONFIG_MAPS=\$(ls -1 /metadata/aconfig/maps 2>/dev/null | wc -l)\"
+    fi
 
     echo '=== PIVOTED INSIDE AOSP 16 CONTAINER ==='
     grep -E '^ro\.build\.(display\.id|version\.release|version\.sdk)=' /system/build.prop | head -n 6
@@ -245,7 +354,7 @@ set +e
         cat /data/local/tmp/sm.log 2>&1 | head -n 20
     fi
 
-    # 2. Derive AOSP 16 BOOTCLASSPATH & SYSTEMSERVERCLASSPATH
+    # 2. Derive guest BOOTCLASSPATH & SYSTEMSERVERCLASSPATH
     if [ -x /apex/com.android.sdkext/bin/derive_classpath ]; then
         if /apex/com.android.sdkext/bin/derive_classpath /data/system/environ/classpath > /data/local/tmp/derive.log 2>&1; then
             echo \"AOSP16_DERIVE_CLASSPATH=OK lines=\$(wc -l < /data/system/environ/classpath)\"
@@ -256,6 +365,60 @@ set +e
             echo 'AOSP16_DERIVE_CLASSPATH=WARN'
             head -n 10 /data/local/tmp/derive.log 2>&1
         fi
+    fi
+
+    # 2b. SDK 37+ (Android 17/18 on SDK 36 host) classpath completion:
+    # derive_classpath filters entries with min_sdk_version >= 37 because host /dev/__properties__
+    # stays safely at ro.build.version.sdk=36. Keep DEX2OATBOOTCLASSPATH an EXACT prefix of BOOTCLASSPATH
+    # by inserting missing /system/framework/*.jar right after /system/framework/framework.jar in both,
+    # and appending missing /apex/*/javalib/*.jar only to the end of BOOTCLASSPATH!
+    if [ \"\$GUEST_SDK\" -ge 37 ] 2>/dev/null && [ -n \"\${BOOTCLASSPATH:-}\" ]; then
+        _BCP=\"\$BOOTCLASSPATH\"
+        _DBCP=\"\${DEX2OATBOOTCLASSPATH:-}\"
+        _SSCP=\"\${SYSTEMSERVERCLASSPATH:-}\"
+        _STCP=\"\${STANDALONE_SYSTEMSERVER_JARS:-}\"
+        _SYS_ADD=\"\"
+        _APEX_ADD=\"\"
+        _ADDED_BCP=0
+        _ADDED_SSCP=0
+        for _pb in /system/etc/classpaths/bootclasspath.pb /system_ext/etc/classpaths/bootclasspath.pb /product/etc/classpaths/bootclasspath.pb /apex/*/etc/classpaths/bootclasspath.pb; do
+            [ -f \"\$_pb\" ] || continue
+            for _jar in \$(\"\$GBB\" strings \"\$_pb\" 2>/dev/null | grep -E '/(system|system_ext|product|apex)/.*\.jar\$' | sed -E 's|^.*(/(system\|system_ext\|product\|apex)/)|\1|' | sort -u); do
+                [ -f \"\$_jar\" ] || continue
+                case \":\$_BCP:\$_SYS_ADD:\$_APEX_ADD:\" in
+                    *\":\$_jar:\"*) ;;
+                    *)
+                        _ADDED_BCP=\$((_ADDED_BCP + 1))
+                        case \"\$_jar\" in
+                            /system/framework/*) _SYS_ADD=\"\$_SYS_ADD:\$_jar\" ;;
+                            *) _APEX_ADD=\"\$_APEX_ADD:\$_jar\" ;;
+                        esac ;;
+                esac
+            done
+        done
+        if [ -n \"\$_SYS_ADD\" ]; then
+            _BCP=\$(printf '%s' \"\$_BCP\" | \"\$GBB\" sed \"s|/system/framework/framework\.jar|/system/framework/framework.jar\$_SYS_ADD|\")
+            _DBCP=\$(printf '%s' \"\$_DBCP\" | \"\$GBB\" sed \"s|/system/framework/framework\.jar|/system/framework/framework.jar\$_SYS_ADD|\")
+        fi
+        if [ -n \"\$_APEX_ADD\" ]; then
+            _BCP=\"\$_BCP\$_APEX_ADD\"
+        fi
+        for _pb in /system/etc/classpaths/systemserverclasspath.pb /system_ext/etc/classpaths/systemserverclasspath.pb /apex/*/etc/classpaths/systemserverclasspath.pb /apex/*/etc/classpaths/standalone-systemserverclasspath.pb; do
+            [ -f \"\$_pb\" ] || continue
+            for _jar in \$(\"\$GBB\" strings \"\$_pb\" 2>/dev/null | grep -E '/(system|system_ext|product|apex)/.*\.jar\$' | sed -E 's|^.*(/(system\|system_ext\|product\|apex)/)|\1|' | sort -u); do
+                [ -f \"\$_jar\" ] || continue
+                case \":\$_SSCP:\$_STCP:\" in
+                    *\":\$_jar:\"*) ;;
+                    *)
+                        _SSCP=\"\$_SSCP:\$_jar\"
+                        _ADDED_SSCP=\$((_ADDED_SSCP + 1)) ;;
+                esac
+            done
+        done
+        export BOOTCLASSPATH=\"\$_BCP\"
+        export DEX2OATBOOTCLASSPATH=\"\$_DBCP\"
+        export SYSTEMSERVERCLASSPATH=\"\$_SSCP\"
+        echo \"SDK37_CLASSPATH_RECOVERED bcp_added=\$_ADDED_BCP sscp_added=\$_ADDED_SSCP\"
     fi
 
     # 3. Verify AOSP 16 ART / dalvikvm64 execution inside isolated container
@@ -514,6 +677,9 @@ set +e
         if [ -n \"\$SS_PID\" ]; then
             echo \"=== ISOLATED CHILD (pid=\$SS_PID) LOGCAT (tail 30) ===\"
             timeout 4 /system/bin/logcat -d -t 300 --pid=\$SS_PID 2>&1 | tail -n 30 || true
+        else
+            echo '=== ISOLATED SYSTEM_SERVER CRASH LOGCAT (tail 50) ==='
+            timeout 4 /system/bin/logcat -b all -d -t 600 2>&1 | grep -E 'FATAL|AndroidRuntime|SystemServer|E System|E Zygote|Caused by:|at com\.android\.server|at android\.' | tail -n 50 || true
         fi
     fi
 

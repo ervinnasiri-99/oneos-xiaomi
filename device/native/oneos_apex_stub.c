@@ -58,12 +58,25 @@ static size_t scan_active_apexes(ApexEntry *out, size_t max_entries) {
         memcpy(mod, fn, base_len);
         mod[base_len] = '\0';
 
+        /* Normalize Google-signed Mainline APEX filenames (com.google.android.<x>.apex)
+         * to their canonical apexd mount name (com.android.<x>) when /apex/com.android.<x> exists! */
+        char mount_name[128];
+        strncpy(mount_name, mod, sizeof(mount_name) - 1);
+        mount_name[sizeof(mount_name) - 1] = '\0';
         char active_dir[192];
-        snprintf(active_dir, sizeof(active_dir), "/apex/%s", mod);
+        snprintf(active_dir, sizeof(active_dir), "/apex/%s", mount_name);
         struct stat st;
-        if (stat(active_dir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (stat(active_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            if (strncmp(mod, "com.google.android.", 19) == 0) {
+                snprintf(mount_name, sizeof(mount_name), "com.android.%s", mod + 19);
+                snprintf(active_dir, sizeof(active_dir), "/apex/%s", mount_name);
+                if (stat(active_dir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            } else {
+                continue;
+            }
+        }
 
-        strncpy(out[n].name, mod, sizeof(out[n].name) - 1);
+        strncpy(out[n].name, mount_name, sizeof(out[n].name) - 1);
         out[n].name[sizeof(out[n].name) - 1] = '\0';
         snprintf(out[n].path, sizeof(out[n].path), "/system/apex/%s", fn);
         n++;
