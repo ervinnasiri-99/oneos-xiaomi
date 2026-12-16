@@ -82,6 +82,10 @@ private val HyperRed = Color(0xFFEF4444)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Request 120 Hz display mode so HyperOS 3 keeps AMOLED at 120 Hz behind ErvinOS overlay
+        window.attributes = window.attributes.apply {
+            preferredRefreshRate = 120f
+        }
         enableEdgeToEdge()
         setContent {
             val dark = isSystemInDarkTheme()

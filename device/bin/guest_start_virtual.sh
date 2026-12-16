@@ -308,6 +308,11 @@ set +e
 
     # Label isolated guest /data and /dev/socket for SELinux Enforcing (host untouched!)
     chcon -R u:object_r:system_data_file:s0 /data 2>/dev/null || true
+    # Keep /data/resource-cache as resourcecache_data_file so Gesture Nav & Material You idmaps load!
+    chown -R 1000:1000 /data/resource-cache 2>/dev/null || true
+    chmod 0771 /data/resource-cache 2>/dev/null || true
+    chmod 0644 /data/resource-cache/* 2>/dev/null || true
+    chcon -R u:object_r:resourcecache_data_file:s0 /data/resource-cache 2>/dev/null || true
     # Keep isolated /data/media world-writable + media_rw_data_file so Camera2 & apps write to /storage/emulated/0
     chmod -R 0777 /data/media 2>/dev/null || true
     chcon -R u:object_r:media_rw_data_file:s0 /data/media 2>/dev/null || true

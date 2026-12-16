@@ -174,18 +174,31 @@ static void vold_notify_str_int_int(AIBinder *cb, uint32_t tx, const char *a, in
     }
 }
 
-static void vold_emit_emulated_storage(void) {
+static void vold_emit_emulated_storage(bool mounted) {
     if (!g_vold_listener) return;
-    /* Expose strictly isolated guest /data/media -> /storage/emulated/0 (ZERO host storage access!) */
-    vold_notify_str_int_str_str_int(g_vold_listener, 5 /* onVolumeCreated */,
-                                    "emulated;0", 2 /* TYPE_EMULATED */, "", "", 0);
-    vold_notify_str_str(g_vold_listener, 8 /* onVolumePathChanged */,
-                        "emulated;0", "/storage/emulated");
-    vold_notify_str_str(g_vold_listener, 9 /* onVolumeInternalPathChanged */,
-                        "emulated;0", "/data/media");
-    vold_notify_str_int_int(g_vold_listener, 6 /* onVolumeStateChanged */,
-                            "emulated;0", 2 /* STATE_MOUNTED */, 0);
-    fprintf(stderr, "[oneos-vold] emitted isolated emulated;0 volume (STATE_MOUNTED -> /storage/emulated)\n");
+    /* Expose strictly isolated guest /data/media -> /storage/emulated/0 (ZERO host storage access!)
+     * Emit STATE_UNMOUNTED first on init/user-start so StorageManagerService sets
+     * MOUNT_FLAG_PRIMARY | MOUNT_FLAG_VISIBLE_FOR_WRITE and calls IVold::mount (tx 15),
+     * then emit paths + STATE_MOUNTED so Camera2 & apps see Environment.MEDIA_MOUNTED! */
+    if (!mounted) {
+        vold_notify_str_int_str_str_int(g_vold_listener, 5 /* onVolumeCreated */,
+                                        "emulated;0", 2 /* TYPE_EMULATED */, "", "", 0);
+        vold_notify_str_str(g_vold_listener, 8 /* onVolumePathChanged */,
+                            "emulated;0", "/storage/emulated");
+        vold_notify_str_str(g_vold_listener, 9 /* onVolumeInternalPathChanged */,
+                            "emulated;0", "/data/media");
+        vold_notify_str_int_int(g_vold_listener, 6 /* onVolumeStateChanged */,
+                                "emulated;0", 0 /* STATE_UNMOUNTED */, 0);
+        fprintf(stderr, "[oneos-vold] emitted isolated emulated;0 (STATE_UNMOUNTED -> awaiting mount)\n");
+    } else {
+        vold_notify_str_str(g_vold_listener, 8 /* onVolumePathChanged */,
+                            "emulated;0", "/storage/emulated");
+        vold_notify_str_str(g_vold_listener, 9 /* onVolumeInternalPathChanged */,
+                            "emulated;0", "/data/media");
+        vold_notify_str_int_int(g_vold_listener, 6 /* onVolumeStateChanged */,
+                                "emulated;0", 2 /* STATE_MOUNTED */, 0);
+        fprintf(stderr, "[oneos-vold] mounted isolated emulated;0 (STATE_MOUNTED -> /storage/emulated)\n");
+    }
     fflush(stderr);
 }
 
@@ -202,14 +215,20 @@ static binder_status_t vold_onTransact(
             if (g_vold_listener_cls) AIBinder_associateClass(cb, g_vold_listener_cls);
             if (g_vold_listener) AIBinder_decStrong(g_vold_listener);
             g_vold_listener = cb;
-            vold_emit_emulated_storage();
+            vold_emit_emulated_storage(false);
         }
         AParcel_writeInt32(out, 0);
         return STATUS_OK;
     }
-    if (method == 4 || method == 7 || method == 8 || method == 15) {
-        /* reset / onUserAdded / onUserStarted / mount -> ensure emulated;0 stays mounted */
-        vold_emit_emulated_storage();
+    if (method == 4 || method == 6 || method == 8) {
+        /* reset / onUserAdded / onUserStarted -> advertise unmounted emulated;0 so SMS mounts it with PRIMARY+VISIBLE */
+        vold_emit_emulated_storage(false);
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
+    if (method == 15) {
+        /* IVold::mount -> transition emulated;0 to STATE_MOUNTED with valid path & internalPath */
+        vold_emit_emulated_storage(true);
         AParcel_writeInt32(out, 0);
         return STATUS_OK;
     }

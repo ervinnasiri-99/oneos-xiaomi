@@ -167,9 +167,9 @@ object RootShell {
 
     suspend fun readBootStage(guest: String): String {
         val safeGuest = guest.replace(Regex("[^a-zA-Z0-9_-]"), "")
-        val (_, out) = execSu("tail -n 6 $BASE/logs/fullscreen-$safeGuest.log 2>/dev/null || true")
+        val (_, out) = execSu("tail -n 40 $BASE/logs/fullscreen-$safeGuest.log 2>/dev/null || true")
         return when {
-            out.contains("ERVINOS_FULLSCREEN_ACTIVE=1") -> "120 Hz Zero-Copy Ekran Aktif"
+            out.contains("PRESENTER_LIVE=1") || out.contains("ERVINOS_FULLSCREEN_ACTIVE=1") -> "120 Hz Zero-Copy Ekran Aktif"
             out.contains("ERVINOS_INSTANT_RESUME=1") -> "Anında Devam Ediliyor (<1sn)..."
             out.contains("READY after") -> "Tam Ekran Devralınıyor..."
             out.contains("Launcher3") || out.contains("UNLOCKED") -> "Launcher3 Hazırlanıyor..."

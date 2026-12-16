@@ -286,7 +286,7 @@ static int recv_frame_msg(int fd, OneosFrameMsg *msg, int *fds_out, uint32_t *nu
  *   eglDupNativeFenceFDANDROID exported to BOTH host ASurfaceTransaction AND guest PresentFence!
  * - Zero CPU waits in the frame loop; 100% kernel dma_fence protection on all 4 hazards.
  */
-#define HOST_RING_SIZE 4
+#define HOST_RING_SIZE 6
 
 using fn_eglGetNativeClientBufferANDROID = EGLClientBuffer (*)(const AHardwareBuffer *);
 using fn_eglCreateImageKHR = EGLImageKHR (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
