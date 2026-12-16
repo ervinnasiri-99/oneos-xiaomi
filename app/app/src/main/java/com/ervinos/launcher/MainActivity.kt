@@ -212,7 +212,7 @@ private fun ErvinOsApp(
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "v2.1",
+                                text = "v2.2",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (dark) HyperBlueLight else HyperBlue,
@@ -249,9 +249,10 @@ private fun ErvinOsApp(
                     icon = Icons.Rounded.Memory,
                     label = if (status.isWarmStandby) {
                         val ram = if (status.guestRamMb > 0) " • ${status.guestRamMb} MB" else ""
-                        "Standby (<1sn)$ram"
+                        "Standby: ${status.activeGuest}$ram"
                     } else {
-                        "Container Kapalı"
+                        val installedCount = status.profiles.count { it.installed }
+                        "$installedCount ROM Kurulu • Kapalı"
                     },
                     color = if (status.isWarmStandby) HyperAmber else secondaryText,
                     modifier = Modifier.weight(1f),
@@ -309,16 +310,19 @@ private fun ErvinOsApp(
 
                     val canLaunch = status.hasRoot && status.runtimeInstalled &&
                         (activeProfile?.installed == true)
+                    val isSameWarmGuest = status.isWarmStandby && status.activeGuest == selectedGuest
 
                     Button(
                         onClick = {
                             if (!canLaunch) return@Button
                             isLaunching = true
                             feedbackMsg = null
-                            launchStage = if (status.isWarmStandby) {
+                            launchStage = if (isSameWarmGuest) {
                                 "Anında Devam Ediliyor (<1sn)..."
+                            } else if (status.isWarmStandby) {
+                                "Önceki ROM Kapatılıp ${activeProfile?.title ?: selectedGuest} Açılıyor..."
                             } else {
-                                "ErvinOS Container Başlatılıyor..."
+                                "${activeProfile?.title ?: selectedGuest} Başlatılıyor..."
                             }
                             scope.launch {
                                 RootShell.launchFullscreen(
@@ -328,13 +332,19 @@ private fun ErvinOsApp(
                                     timeoutSec = timeoutSec,
                                     autoConfirm = autoConfirm,
                                 )
-                                val maxTicks = if (status.isWarmStandby) 6 else 45
+                                val maxTicks = if (isSameWarmGuest) 6 else 135
                                 repeat(maxTicks) {
                                     delay(1500)
                                     launchStage = RootShell.readBootStage(selectedGuest)
                                     if (launchStage.contains("Aktif")) {
                                         isLaunching = false
                                         onEnterFullscreen()
+                                        return@launch
+                                    }
+                                    if (launchStage.startsWith("Hata:")) {
+                                        isLaunching = false
+                                        feedbackMsg = launchStage
+                                        status = RootShell.probeStatus()
                                         return@launch
                                     }
                                 }
@@ -359,10 +369,12 @@ private fun ErvinOsApp(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (status.isWarmStandby) {
+                            text = if (isSameWarmGuest) {
                                 "ErvinOS'a Anında Geç (<1sn)"
+                            } else if (status.isWarmStandby) {
+                                "${activeProfile?.title ?: selectedGuest} Geçiş Yap"
                             } else {
-                                "ErvinOS'u Tam Ekran Başlat"
+                                "${activeProfile?.title ?: selectedGuest} Başlat"
                             },
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,

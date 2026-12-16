@@ -56,11 +56,16 @@ object RootShell {
             echo "NET=$([ -f $BASE/bin/oneos-net-agent.dex ] && echo 1 || echo 0)"
             echo "AUD=$([ -x $BASE/bin/oneos-audio-sink ] && echo 1 || echo 0)"
             WARM=0
+            ACTIVE_GUEST=""
             if [ -f $BASE/run/guest.pid ] && [ -f $BASE/run/ipc/guest.ready ]; then
                 GPID=$(cat $BASE/run/guest.pid 2>/dev/null)
-                if [ -n "${'$'}GPID" ] && kill -0 "${'$'}GPID" 2>/dev/null; then WARM=1; fi
+                if [ -n "${'$'}GPID" ] && kill -0 "${'$'}GPID" 2>/dev/null; then
+                    WARM=1
+                    ACTIVE_GUEST=$(cat $BASE/run/guest.name 2>/dev/null || echo "")
+                fi
             fi
             echo "WARM=${'$'}WARM"
+            echo "ACTIVE_GUEST=${'$'}ACTIVE_GUEST"
             RAM_BYTES=0
             if [ -r /sys/fs/cgroup/oneos_guest/memory.current ]; then
                 RAM_BYTES=$(cat /sys/fs/cgroup/oneos_guest/memory.current 2>/dev/null || echo 0)
@@ -96,6 +101,7 @@ object RootShell {
             hasRoot = kv["ROOT_UID"] == "0",
             runtimeInstalled = kv["RUNTIME"] == "1",
             isWarmStandby = kv["WARM"] == "1",
+            activeGuest = kv["ACTIVE_GUEST"].orEmpty().ifEmpty { "aosp16-bp2a" },
             guestRamMb = ramBytes / (1024L * 1024L),
             hasCameraBridge = kv["CAM"] == "1",
             hasNetAgent = kv["NET"] == "1",
@@ -114,16 +120,16 @@ object RootShell {
         )
         val known = listOf(
             item("aosp16-bp2a", "AOSP 16 (BP2A)", "Saf Android 16 • 120 Hz EGL + Camera2 + Wi-Fi", "SDK 36"),
-            item("oxygenos16", "OxygenOS 16", "OnePlus CPH2745 (BP2A) • Host ile 1:1 SDK 36", "SDK 36 • 6.2 GB"),
+            item("oxygenos16", "OxygenOS 16", "OnePlus CPH2745 • Android 16 (295 servis doğrulandı)", "SDK 36 • 6.2 GB"),
+            item("pixelos17", "PixelOS 17", "POCO F7 • Android 17 (SDK 37 motoru doğrulandı)", "SDK 37 • 2.6 GB"),
+            item("coloros17", "ColorOS 17", "OPPO Find X9 Ultra • Yakında kurulacak", "SDK 37 • 7.1 GB"),
+            item("oneui95", "One UI 9.5 Beta 2", "Samsung Galaxy S26 Ultra • Yakında kurulacak", "SDK 37 • 7.9 GB"),
             item("lineageos24", "LineageOS 24", "OnePlus 15 • En hafif SDK 37 AOSP ROM", "SDK 37 • 1.1 GB"),
-            item("pixelos17", "PixelOS 17", "POCO F7 • GApps + Pixel Launcher deneyimi", "SDK 37 • 2.6 GB"),
             item("evox17", "Evolution X 17", "Redmi Note 13 Pro • GApps + Özelleştirme", "SDK 37 • 3.2 GB"),
             item("infinityx41", "Infinity-X 4.1", "Find X9 Ultra • Custom AOSP + GApps", "SDK 37 • 3.3 GB"),
             item("pixel11pro", "Pixel 11 Pro (kodiak)", "Resmi Google Pixel sistem imajı", "SDK 37 • 3.3 GB"),
             item("pixel9proxl", "Pixel 9 Pro XL (komodo)", "Resmi Google Pixel 9 Pro XL imajı", "SDK 37 • 2.9 GB"),
             item("nothingos5", "Nothing OS 5.0", "Nothing Metroid / A-Series • Safa yakın OEM", "SDK 37 • 3.1 GB"),
-            item("coloros17", "ColorOS 17", "OPPO Find X9 Ultra / Find N6 Global", "SDK 37 • 7.1 GB"),
-            item("oneui95", "One UI 9.5 Beta 2", "Samsung Galaxy S26 Ultra sistem imajı", "SDK 37 • 7.9 GB"),
             item("originos7", "OriginOS 7", "vivo PD2609MA sistem imajı", "SDK 37 • 8.5 GB"),
             item("hyperos4", "HyperOS 4 Global", "Xiaomi HyperOS 4 Global / 18 Fold", "SDK 37 • 5.6 GB"),
             item("android18", "Android 18 DP21", "Google Android 18 Developer Preview GSI", "DP21 • 2.1 GB"),
@@ -138,7 +144,7 @@ object RootShell {
                 badge = "Kurulu",
             )
         }
-        return known + extras
+        return (known + extras).sortedByDescending { it.installed }
     }
 
     suspend fun launchFullscreen(
@@ -167,15 +173,17 @@ object RootShell {
 
     suspend fun readBootStage(guest: String): String {
         val safeGuest = guest.replace(Regex("[^a-zA-Z0-9_-]"), "")
-        val (_, out) = execSu("tail -n 40 $BASE/logs/fullscreen-$safeGuest.log 2>/dev/null || true")
+        val (_, out) = execSu("tail -n 45 $BASE/logs/fullscreen-$safeGuest.log 2>/dev/null || true")
         return when {
+            out.contains("GUEST_BOOT_FAILED=") || out.contains("ERROR: Guest") -> "Hata: Container açılamadı"
             out.contains("PRESENTER_LIVE=1") || out.contains("ERVINOS_FULLSCREEN_ACTIVE=1") -> "120 Hz Zero-Copy Ekran Aktif"
             out.contains("ERVINOS_INSTANT_RESUME=1") -> "Anında Devam Ediliyor (<1sn)..."
             out.contains("READY after") -> "Tam Ekran Devralınıyor..."
-            out.contains("Launcher3") || out.contains("UNLOCKED") -> "Launcher3 Hazırlanıyor..."
-            out.contains("system_server") -> "Android 16 system_server Başlatılıyor..."
+            out.contains("UNLOCKED") || out.contains("Launcher") -> "Ana Ekran Hazırlanıyor..."
+            out.contains("system_server") -> "system_server Başlatılıyor..."
             out.contains("SURFACEFLINGER") -> "İzole SurfaceFlinger & Camera2 Açılıyor..."
             out.contains("PIVOTED") -> "İzole Container Mount Edildi..."
+            out.contains("Switching warm Standby") -> "Önceki ROM Kapatılıyor..."
             else -> "ErvinOS Container Hazırlanıyor..."
         }
     }
@@ -184,5 +192,5 @@ object RootShell {
         execSu("mkdir -p $BASE/run && touch $BASE/run/watchdog.confirm && echo OK")
 
     suspend fun stopGuest(): Pair<Int, String> =
-        execSu("/system/bin/sh $BASE/bin/guest_stop.sh")
+        execSu("rm -f $BASE/run/guest.name; /system/bin/sh $BASE/bin/guest_stop.sh")
 }

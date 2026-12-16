@@ -20,7 +20,7 @@ TIMEOUT="${ONEOS_TIMEOUT:-60}"
 HOLD_MS="${ONEOS_HOLD_MS:-3000}"
 REFRESH_HZ="${ONEOS_REFRESH_HZ:-120}"
 STANDBY="${ONEOS_STANDBY:-1}"
-BOOT_WAIT="${ONEOS_BOOT_WAIT:-180}"
+BOOT_WAIT="${ONEOS_BOOT_WAIT:-220}"
 DRY_RUN="${ONEOS_DRY_RUN:-0}"
 RUN_DIR="$BASE/run"
 IPC_DIR="$RUN_DIR/ipc"
@@ -80,21 +80,28 @@ cleanup_phase2() {
         sleep 1
         kill -KILL "$GUEST_PID" 2>/dev/null || true
     fi
-    rm -f "$RUN_DIR/guest.pid"
+    rm -f "$RUN_DIR/guest.pid" "$RUN_DIR/guest.name"
     "$BB" umount "$IPC_DIR" 2>/dev/null || "$BB" umount -l "$IPC_DIR" 2>/dev/null || true
     /system/bin/sh "$BASE/bin/guest_stop.sh" >> "$LOG" 2>&1 || true
     echo "[$(date '+%F %T')] ErvinOS Full Stop complete; HyperOS 3 active" | tee -a "$LOG"
 }
 trap cleanup_phase2 EXIT INT TERM
 
-# Check if guest is ALREADY warm in Standby (< 1s instant resume!)
+# Check if THE SAME guest is ALREADY warm in Standby (< 1s instant resume!)
+# If a DIFFERENT guest is warm in Standby, stop it cleanly first before booting the newly selected guest!
 WARM_RESUME=0
 if [ -f "$RUN_DIR/guest.pid" ] && [ -f "$IPC_DIR/guest.ready" ]; then
     OLD_PID=$(cat "$RUN_DIR/guest.pid" 2>/dev/null || true)
+    OLD_GUEST=$(cat "$RUN_DIR/guest.name" 2>/dev/null || true)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-        GUEST_PID="$OLD_PID"
-        WARM_RESUME=1
-        echo "[$(date '+%F %T')] ERVINOS_INSTANT_RESUME=1 guest=$GUEST pid=$GUEST_PID (<1s switch!)" | tee -a "$LOG"
+        if [ "$OLD_GUEST" = "$GUEST" ]; then
+            GUEST_PID="$OLD_PID"
+            WARM_RESUME=1
+            echo "[$(date '+%F %T')] ERVINOS_INSTANT_RESUME=1 guest=$GUEST pid=$GUEST_PID (<1s switch!)" | tee -a "$LOG"
+        else
+            echo "[$(date '+%F %T')] Switching warm Standby guest ($OLD_GUEST -> $GUEST): stopping old container cleanly..." | tee "$LOG"
+            /system/bin/sh "$BASE/bin/guest_stop.sh" >> "$LOG" 2>&1 || true
+        fi
     fi
 fi
 
@@ -104,6 +111,7 @@ if [ "$WARM_RESUME" = "0" ]; then
     rm -f "$RUN_DIR/watchdog.confirm" "$IPC_DIR/guest.ready" "$IPC_DIR/guest.failed" "$IPC_DIR/guest.stop" "$IPC_DIR/frame.sock" "$IPC_DIR/touch.sock"
 
     echo "[$(date '+%F %T')] ErvinOS v2: Booting isolated $GUEST @ ${REFRESH_HZ}Hz (HyperOS 3 stays untouched)..." | tee "$LOG"
+    echo "$GUEST" > "$RUN_DIR/guest.name"
     ONEOS_GUEST="$GUEST" ONEOS_IPC_DIR="$IPC_DIR" ONEOS_REFRESH_HZ="$REFRESH_HZ" \
         "$BB" setsid /system/bin/sh "$BASE/bin/guest_start_virtual.sh" </dev/null >> "$LOG" 2>&1 &
     GUEST_PID=$!
