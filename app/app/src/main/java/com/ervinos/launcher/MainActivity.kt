@@ -80,11 +80,27 @@ private val HyperAmber = Color(0xFFF59E0B)
 private val HyperRed = Color(0xFFEF4444)
 
 class MainActivity : ComponentActivity() {
+    private var isResumedState = mutableStateOf(true)
+
+    override fun onResume() {
+        super.onResume()
+        isResumedState.value = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isResumedState.value = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Request 120 Hz display mode so HyperOS 3 keeps AMOLED at 120 Hz behind ErvinOS overlay
+        // Lock exact 120 Hz Display.Mode so HyperOS 3 keeps AMOLED at 120 Hz during transition
+        val mode120 = display?.supportedModes?.maxByOrNull { it.refreshRate }
         window.attributes = window.attributes.apply {
-            preferredRefreshRate = 120f
+            preferredRefreshRate = mode120?.refreshRate ?: 120f
+            if (mode120 != null) {
+                preferredDisplayModeId = mode120.modeId
+            }
         }
         enableEdgeToEdge()
         setContent {
@@ -109,7 +125,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
             MaterialTheme(colorScheme = scheme) {
-                ErvinOsApp(dark = dark)
+                ErvinOsApp(
+                    dark = dark,
+                    isAppResumed = isResumedState.value,
+                    onEnterFullscreen = { moveTaskToBack(true) },
+                )
             }
         }
     }
@@ -117,7 +137,11 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ErvinOsApp(dark: Boolean) {
+private fun ErvinOsApp(
+    dark: Boolean,
+    isAppResumed: Boolean,
+    onEnterFullscreen: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf(ErvinStatus()) }
     var selectedGuest by remember { mutableStateOf("aosp16-bp2a") }
@@ -136,11 +160,12 @@ private fun ErvinOsApp(dark: Boolean) {
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isAppResumed) {
+        if (!isAppResumed) return@LaunchedEffect
         status = RootShell.probeStatus()
-        while (true) {
-            delay(3500)
-            if (!isLaunching && !isStopping) {
+        while (isAppResumed) {
+            delay(4000)
+            if (!isLaunching && !isStopping && isAppResumed) {
                 status = RootShell.probeStatus()
             }
         }
@@ -308,9 +333,8 @@ private fun ErvinOsApp(dark: Boolean) {
                                     delay(1500)
                                     launchStage = RootShell.readBootStage(selectedGuest)
                                     if (launchStage.contains("Aktif")) {
-                                        delay(800)
                                         isLaunching = false
-                                        status = RootShell.probeStatus()
+                                        onEnterFullscreen()
                                         return@launch
                                     }
                                 }

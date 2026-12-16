@@ -92,6 +92,11 @@ set +e
             \"\$BB\" mount --make-rslave \"\$ROOTFS/\$d\" 2>/dev/null || true
         fi
     done
+    # Mask Xiaomi/MTK UI RRO APKs in /vendor/overlay strictly inside guest mount-ns so host
+    # HyperOS FrameworkResOverlay never pollutes guest icon shapes, navbar mode, or Settings!
+    if [ -d \"\$ROOTFS/vendor/overlay\" ]; then
+        \"\$BB\" mount -t tmpfs -o size=1M,mode=0755,ro tmpfs \"\$ROOTFS/vendor/overlay\" 2>/dev/null || true
+    fi
 
     # Build a private guest /apex tmpfs (never mutates host /apex!):
     # bind all host /apex/* entries, then overlay guest-specific APEXes (e.g. com.android.i18n, com.android.nfcservices)
@@ -259,6 +264,46 @@ set +e
         _REMAP_CNT=\$((_REMAP_CNT + 1))
     done
     echo \"GUEST_SE_SERVICE_CONTEXTS_SANITIZED files=\$_REMAP_CNT\"
+
+    # Universal guest SELinux seapp_contexts sanitizer (100% isolated inside guest mount-ns; host UNTOUCHED!):
+    # Maps any OEM or Android 17+ app domain=/type= (e.g. PixelOS/OnePlus/Oppo/Samsung custom app domains)
+    # unknown to host kernel SELinux policy to valid priv_app / app_data_file so zygote64 never aborts app forks!
+    _HOST_SEAPP_FILE=\"\$GDATA/oneos_se/host_valid_seapp.txt\"
+    cat /system/etc/selinux/plat_seapp_contexts \
+        /system_ext/etc/selinux/system_ext_seapp_contexts \
+        /product/etc/selinux/product_seapp_contexts \
+        /vendor/etc/selinux/vendor_seapp_contexts 2>/dev/null | \
+        \"\$BB\" awk '{ for (i=1; i<=NF; i++) if (\$i ~ /^(domain|type)=/) print \$i }' | \"\$BB\" sort -u > \"\$_HOST_SEAPP_FILE\"
+    _SEAPP_CNT=0
+    for _rel in system/etc/selinux/plat_seapp_contexts system/system_ext/etc/selinux/system_ext_seapp_contexts system/product/etc/selinux/product_seapp_contexts; do
+        _gfile=\"\$ROOTFS/\$_rel\"
+        [ -f \"\$_gfile\" ] || continue
+        _out=\"\$GDATA/oneos_se/\$(basename \"\$_rel\")\"
+        \"\$BB\" awk '
+            NR == FNR { valid[\$1] = 1; next }
+            /^#/ || NF == 0 { print; next }
+            {
+                is_priv = 0
+                for (i=1; i<=NF; i++) if (\$i ~ /^isPrivApp=true/) is_priv = 1
+                out = \"\"
+                for (i=1; i<=NF; i++) {
+                    tok = \$i
+                    if (tok ~ /^domain=/ && !(tok in valid)) {
+                        tok = is_priv ? \"domain=priv_app\" : \"domain=untrusted_app\"
+                    } else if (tok ~ /^type=/ && !(tok in valid)) {
+                        tok = \"type=app_data_file\"
+                    }
+                    out = (i == 1) ? tok : (out \" \" tok)
+                }
+                print out
+            }
+        ' \"\$_HOST_SEAPP_FILE\" \"\$_gfile\" > \"\$_out\"
+        chmod 0644 \"\$_out\" 2>/dev/null || true
+        chcon u:object_r:seapp_contexts_file:s0 \"\$_out\" 2>/dev/null || true
+        \"\$BB\" mount --bind \"\$_out\" \"\$_gfile\" 2>/dev/null || true
+        _SEAPP_CNT=\$((_SEAPP_CNT + 1))
+    done
+    echo \"GUEST_SE_SEAPP_CONTEXTS_SANITIZED files=\$_SEAPP_CNT\"
 
     # Pivot into AOSP 16 rootfs and detach host root completely
     cd \"\$ROOTFS\"
@@ -471,6 +516,15 @@ set +e
 
     # Label isolated guest /data and /dev/socket for SELinux Enforcing (host untouched!)
     chcon -R u:object_r:system_data_file:s0 /data 2>/dev/null || true
+    chown 1000:2000 /data/misc/adb 2>/dev/null || true
+    chmod 2750 /data/misc/adb 2>/dev/null || true
+    chcon u:object_r:adb_keys_file:s0 /data/misc/adb 2>/dev/null || true
+    chown 1000:1000 /data/misc/keychain /data/misc/gatekeeper 2>/dev/null || true
+    chcon u:object_r:keychain_data_file:s0 /data/misc/keychain 2>/dev/null || true
+    chcon u:object_r:gatekeeper_data_file:s0 /data/misc/gatekeeper 2>/dev/null || true
+    chcon u:object_r:keystore_data_file:s0 /data/misc/keystore 2>/dev/null || true
+    chcon u:object_r:wifi_data_file:s0 /data/misc/wifi 2>/dev/null || true
+    chcon u:object_r:bluetooth_data_file:s0 /data/misc/bluedroid 2>/dev/null || true
     # Keep /data/resource-cache as resourcecache_data_file so Gesture Nav & Material You idmaps load!
     chown -R 1000:1000 /data/resource-cache 2>/dev/null || true
     chmod 0771 /data/resource-cache 2>/dev/null || true
@@ -547,8 +601,10 @@ set +e
         /data/oneos_bin/oneos-zygote-launcher > /data/local/tmp/zygote.log 2>&1 &
         ZYG_PID=\$!
         t=0
+        # 5. Launch isolated guest zygote + system_server (wait up to 210s for BOOT_COMPLETED + RUNNING_UNLOCKED)
+        t=0
         UI_SEEN=0
-        while [ \$t -lt 110 ]; do
+        while [ \$t -lt 210 ]; do
             sleep 3
             t=\$((t + 3))
             if ! kill -0 \$ZYG_PID 2>/dev/null; then
@@ -559,16 +615,19 @@ set +e
             SS_LINE=\$(ps -o pid,ppid,args -A 2>/dev/null | awk -v z=\"\$ZYG_PID\" '\$2==z {print \$1\":\"\$3}' | tr '\n' ' ')
             echo \"[\${t}s] services=\$SVC_CNT children=[\$SS_LINE]\"
             UNLOCKED=0
-            if [ \"\$t\" -ge 54 ] && timeout 2 /system/bin/dumpsys user 2>/dev/null | grep -q 'RUNNING_UNLOCKED'; then
+            if [ \"\$t\" -ge 30 ] && timeout 2 /system/bin/dumpsys user 2>/dev/null | grep -q 'RUNNING_UNLOCKED'; then
                 UNLOCKED=1
             fi
             if [ \"\$UNLOCKED\" = \"1\" ] || echo \"\$SS_LINE\" | grep -qE 'launcher3'; then
                 UI_SEEN=\$((UI_SEEN + 1))
                 if [ \"\$UI_SEEN\" -ge 2 ] || [ \"\$UNLOCKED\" = \"1\" ]; then
-                    echo \"[\${t}s] AOSP 16 User 0 UNLOCKED / Launcher3 ready — bringing QuickstepLauncher HOME to front...\"
+                    echo \"[\${t}s] Guest User 0 UNLOCKED / Launcher ready — bringing HOME to front...\"
                     timeout 3 /system/bin/settings put global device_provisioned 1 2>/dev/null || true
                     timeout 3 /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true
                     timeout 3 /system/bin/settings put system screen_off_timeout 600000 2>/dev/null || true
+                    timeout 3 /system/bin/pm disable-user --user 0 com.google.android.setupwizard >/dev/null 2>&1 || true
+                    timeout 3 /system/bin/pm disable-user --user 0 com.android.provision >/dev/null 2>&1 || true
+                    timeout 3 /system/bin/pm disable-user --user 0 com.google.android.as >/dev/null 2>&1 || true
                     timeout 3 /system/bin/svc power stayon true 2>/dev/null || true
                     timeout 3 /system/bin/locksettings set-disabled true 2>/dev/null || true
                     timeout 3 /system/bin/input keyevent 224 2>/dev/null || true
@@ -578,7 +637,7 @@ set +e
                     sleep 2
                     break
                 fi
-            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 90 ]; then
+            elif echo \"\$SS_LINE\" | grep -qE 'systemui' && [ \"\$t\" -ge 150 ]; then
                 echo \"[\${t}s] Fallback trigger: launching HOME...\"
                 timeout 3 /system/bin/settings put global device_provisioned 1 2>/dev/null || true
                 timeout 3 /system/bin/settings put secure user_setup_complete 1 2>/dev/null || true

@@ -586,7 +586,9 @@ static int egl_blit_frame(EglBlitEngine *e, int32_t guest_slot, int ring_idx,
 
 struct HostRingSync {
     pthread_mutex_t mu;
+    pthread_cond_t  cv;
     int  rel_fence[HOST_RING_SIZE];
+    bool in_flight[HOST_RING_SIZE];
     int  active_idx;
 };
 
@@ -606,7 +608,9 @@ static void on_tx_complete(void *context, ASurfaceTransactionStats *stats) {
     if (item->prev_idx >= 0 && item->prev_idx < HOST_RING_SIZE) {
         if (st->rel_fence[item->prev_idx] >= 0) close(st->rel_fence[item->prev_idx]);
         st->rel_fence[item->prev_idx] = rf;
+        st->in_flight[item->prev_idx] = false;
         rf = -1;
+        pthread_cond_broadcast(&st->cv);
     }
     pthread_mutex_unlock(&st->mu);
 
@@ -866,7 +870,15 @@ int main(int argc, char **argv) {
                 memset(slot_hbs, 0, sizeof(slot_hbs));
                 HostRingSync *ring_sync = reinterpret_cast<HostRingSync *>(calloc(1, sizeof(HostRingSync)));
                 pthread_mutex_init(&ring_sync->mu, nullptr);
-                for (int i = 0; i < HOST_RING_SIZE; i++) ring_sync->rel_fence[i] = -1;
+                pthread_condattr_t cattr;
+                pthread_condattr_init(&cattr);
+                pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+                pthread_cond_init(&ring_sync->cv, &cattr);
+                pthread_condattr_destroy(&cattr);
+                for (int i = 0; i < HOST_RING_SIZE; i++) {
+                    ring_sync->rel_fence[i] = -1;
+                    ring_sync->in_flight[i] = false;
+                }
                 ring_sync->active_idx = -1;
                 int ring_cursor = 0;
                 int cli = -1;
@@ -924,8 +936,21 @@ int main(int argc, char **argv) {
                             int prev_idx = -1;
                             int hrf = -1;
                             pthread_mutex_lock(&ring_sync->mu);
+                            if (ring_sync->in_flight[idx]) {
+                                struct timespec ts;
+                                clock_gettime(CLOCK_MONOTONIC, &ts);
+                                ts.tv_nsec += 35000000L; /* max 35ms backpressure if host SF drops to 60Hz */
+                                if (ts.tv_nsec >= 1000000000L) {
+                                    ts.tv_sec += 1;
+                                    ts.tv_nsec -= 1000000000L;
+                                }
+                                while (ring_sync->in_flight[idx] && !g_stop) {
+                                    if (pthread_cond_timedwait(&ring_sync->cv, &ring_sync->mu, &ts) == ETIMEDOUT) break;
+                                }
+                            }
                             prev_idx = ring_sync->active_idx;
                             ring_sync->active_idx = idx;
+                            ring_sync->in_flight[idx] = true;
                             hrf = ring_sync->rel_fence[idx];
                             ring_sync->rel_fence[idx] = -1;
                             pthread_mutex_unlock(&ring_sync->mu);
@@ -945,6 +970,9 @@ int main(int argc, char **argv) {
                             ASurfaceTransaction_setBuffer(ftx, sc, egl_blit.host_hb[idx], host_fence);
                             ASurfaceTransaction_setBufferTransparency(ftx, sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
                             ASurfaceTransaction_setBufferDataSpace(ftx, sc, ADATASPACE_SRGB);
+                            if (refresh_hz > 0.0f && (frames % 60) == 0 && gui.stx_set_frame_rate_strategy) {
+                                gui.stx_set_frame_rate_strategy(ftx, sc, refresh_hz, 1, 1);
+                            }
                             if (item) {
                                 ASurfaceTransaction_setOnComplete(ftx, item, on_tx_complete);
                             }

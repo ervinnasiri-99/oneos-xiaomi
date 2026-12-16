@@ -58,6 +58,16 @@ static size_t scan_active_apexes(ApexEntry *out, size_t max_entries) {
         memcpy(mod, fn, base_len);
         mod[base_len] = '\0';
 
+        /* Strip OEM/Mainline compression suffixes (_tplus_compressed, _compressed, _tplus) */
+        size_t mlen = strlen(mod);
+        if (mlen > 17 && strcmp(mod + mlen - 17, "_tplus_compressed") == 0) {
+            mod[mlen - 17] = '\0';
+        } else if (mlen > 11 && strcmp(mod + mlen - 11, "_compressed") == 0) {
+            mod[mlen - 11] = '\0';
+        } else if (mlen > 6 && strcmp(mod + mlen - 6, "_tplus") == 0) {
+            mod[mlen - 6] = '\0';
+        }
+
         /* Normalize Google-signed Mainline APEX filenames (com.google.android.<x>.apex)
          * to their canonical apexd mount name (com.android.<x>) when /apex/com.android.<x> exists! */
         char mount_name[128];
@@ -843,8 +853,6 @@ static const StubSpec kStubs[] = {
     { "android.hardware.usb.IUsb/default", "android.hardware.usb.IUsb", true, false },
     { "android.system.keystore2.IKeystoreService/default", "android.system.keystore2.IKeystoreService", true, false },
     { "android.hardware.soundtrigger3.ISoundTriggerHw/default", "android.hardware.soundtrigger3.ISoundTriggerHw", true, false },
-    { "android.hardware.biometrics.fingerprint.IFingerprint/default", "android.hardware.biometrics.fingerprint.IFingerprint", true, false },
-    { "android.hardware.biometrics.face.IFace/default", "android.hardware.biometrics.face.IFace", true, false },
     { "android.hardware.gatekeeper.IGatekeeper/default", "android.hardware.gatekeeper.IGatekeeper", true, false },
     { "android.hardware.weaver.IWeaver/default", "android.hardware.weaver.IWeaver", true, false },
     { "android.hardware.authsecret.IAuthSecret/default", "android.hardware.authsecret.IAuthSecret", true, false },

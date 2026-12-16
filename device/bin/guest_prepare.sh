@@ -136,9 +136,11 @@ if [ "${GUEST_SDK:-36}" -ge 37 ] 2>/dev/null; then
         _bn=$(basename "$_src")
         case "$_bn" in
             *.capex) _base="${_bn%.capex}"; _cap=1 ;;
+            *_compressed.apex) _base="${_bn%_compressed.apex}"; _cap=1 ;;
             *.apex)  _base="${_bn%.apex}";  _cap=0 ;;
             *) continue ;;
         esac
+        _base="${_base%_tplus}"
         # Skip massive VNDK/compos/microdroid/test APEXes that aren't part of Android framework boot
         case "$_base" in
             *vndk*|*compos*|*microdroid*|*testing*|*tzdata*) continue ;;
@@ -164,6 +166,14 @@ else
                 break
             elif [ -f "$ROOTFS/system/apex/${prefix}.capex" ]; then
                 _src="$ROOTFS/system/apex/${prefix}.capex"
+                _is_capex=1
+                break
+            elif [ -f "$ROOTFS/system/apex/${prefix}_compressed.apex" ]; then
+                _src="$ROOTFS/system/apex/${prefix}_compressed.apex"
+                _is_capex=1
+                break
+            elif [ -f "$ROOTFS/system/apex/${prefix}_tplus_compressed.apex" ]; then
+                _src="$ROOTFS/system/apex/${prefix}_tplus_compressed.apex"
                 _is_capex=1
                 break
             fi
