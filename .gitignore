@@ -17,3 +17,10 @@ guests/
 *.key
 *.jks
 *.keystore
+.tools/
+app/build/
+app/app/build/
+app/.gradle/
+app/local.properties
+*.apk
+*.dex

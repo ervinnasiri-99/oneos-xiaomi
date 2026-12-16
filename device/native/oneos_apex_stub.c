@@ -838,7 +838,14 @@ static const StubSpec kStubs[] = {
     { "android.security.legacykeystore", "android.security.legacykeystore.ILegacyKeystore", false, false },
 };
 
-int main(void) {
+int main(int argc, char **argv) {
+    bool skip_camera_stub = false;
+    bool skip_audio_stub = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--no-camera-stub") == 0) skip_camera_stub = true;
+        else if (strcmp(argv[i], "--no-audio-stub") == 0) skip_audio_stub = true;
+    }
+
     void *h = dlopen("libbinder_ndk.so", RTLD_NOW);
     if (!h) return 1;
     fn_add_service add_service = (fn_add_service)dlsym(h, "AServiceManager_addService");
@@ -874,6 +881,16 @@ int main(void) {
     }
     size_t count = sizeof(kStubs) / sizeof(kStubs[0]);
     for (size_t i = 0; i < count; i++) {
+        if (skip_camera_stub && strcmp(kStubs[i].name, "media.camera") == 0) {
+            fprintf(stderr, "[oneos-stub] skipping media.camera (--no-camera-stub)\n");
+            continue;
+        }
+        if (skip_audio_stub &&
+            (strcmp(kStubs[i].name, "media.audio_flinger") == 0 ||
+             strcmp(kStubs[i].name, "media.audio_policy") == 0)) {
+            fprintf(stderr, "[oneos-stub] skipping %s (--no-audio-stub)\n", kStubs[i].name);
+            continue;
+        }
         AIBinder_Class_onTransact fn = kStubs[i].is_apex ? apex_onTransact : stub_onTransact;
         if (strcmp(kStubs[i].name, "android.system.keystore2.IKeystoreService/default") == 0) {
             fn = keystore_onTransact;

@@ -7,9 +7,11 @@ set -eu
 BASE="/data/adb/oneos-mi"
 BB="/data/adb/ksu/bin/busybox"
 
-# 0. Immediately release physical screen & touch FIRST (< 16 ms return to HyperOS 3)
+# 0. Immediately release physical screen, touch, camera, and audio FIRST (< 16 ms return to HyperOS 3)
 pkill -TERM -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
 pkill -TERM -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
+pkill -TERM -f '/data/adb/oneos-mi/bin/oneos-camera-bridge' 2>/dev/null || true
+pkill -TERM -f '/data/adb/oneos-mi/bin/oneos-audio-sink' 2>/dev/null || true
 touch "$BASE/run/ipc/guest.stop" 2>/dev/null || true
 
 # 1. Stop tracked guest PIDs if any
@@ -25,6 +27,8 @@ fi
 sleep 0.2
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
+pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-camera-bridge' 2>/dev/null || true
+pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-audio-sink' 2>/dev/null || true
 # NEVER scan /proc/*/mountinfo to kill PIDs! Android host daemons (vold/zygote/system_server)
 # run in private mount namespaces with shared propagation and inherit host mountinfo entries.
 # Only terminate processes explicitly launched from /data/oneos_bin/ or tracked in guest.pid/cgroup.

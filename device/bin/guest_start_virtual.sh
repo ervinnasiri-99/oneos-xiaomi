@@ -39,8 +39,8 @@ if [ -n "$FRP_LOOP" ]; then
 fi
 cp -f "$BB" "$GDATA/oneos_bin/busybox"
 chmod 0755 "$GDATA/oneos_bin/busybox"
-for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub oneos-bpf-clone oneos-input-injector; do
-    if [ -x "$BASE/bin/$helper" ]; then
+for helper in oneos-headless-composer3 oneos-zygote-launcher oneos-prop-sink oneos-apex-stub oneos-bpf-clone oneos-input-injector oneos-camera-provider oneos-camera-bridge oneos-net-agent.dex; do
+    if [ -f "$BASE/bin/$helper" ]; then
         cp -f "$BASE/bin/$helper" "$GDATA/oneos_bin/$helper"
         chmod 0755 "$GDATA/oneos_bin/$helper"
     fi
@@ -320,10 +320,26 @@ set +e
         sleep 0.2
     fi
     APEX_PID=""
+    CAMPROV_PID=""
+    CAMSRV_PID=""
+    APEX_ARGS=""
+    if [ -x /data/oneos_bin/oneos-camera-provider ] && [ -x /system/bin/cameraserver ]; then
+        APEX_ARGS="--no-camera-stub"
+    fi
     if [ -x /data/oneos_bin/oneos-apex-stub ]; then
-        /data/oneos_bin/oneos-apex-stub > /data/local/tmp/apex_stub.log 2>&1 &
+        /data/oneos_bin/oneos-apex-stub \$APEX_ARGS > /data/local/tmp/apex_stub.log 2>&1 &
         APEX_PID=\$!
         sleep 0.2
+    fi
+    if [ -x /data/oneos_bin/oneos-camera-provider ] && [ -x /system/bin/cameraserver ]; then
+        /data/oneos_bin/oneos-camera-provider --sock /data/oneos_ipc/camera.sock > /data/local/tmp/camera_provider.log 2>&1 &
+        CAMPROV_PID=\$!
+        sleep 0.3
+        /system/bin/cameraserver > /data/local/tmp/cameraserver.log 2>&1 &
+        CAMSRV_PID=\$!
+        sleep 0.4
+        kill -0 \$CAMPROV_PID 2>/dev/null && echo \"AOSP16_CAMPROV_ALIVE=1 pid=\$CAMPROV_PID\" || echo 'AOSP16_CAMPROV_ALIVE=0'
+        kill -0 \$CAMSRV_PID 2>/dev/null && echo \"AOSP16_CAMSRV_ALIVE=1 pid=\$CAMSRV_PID\" || echo 'AOSP16_CAMSRV_ALIVE=0'
     fi
     HEALTH_PID=""
     if [ -x /vendor/bin/hw/android.hardware.health-service.example ]; then
@@ -418,6 +434,14 @@ set +e
                 timeout 3 /system/bin/svc bluetooth disable >/dev/null 2>&1 || true
                 timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
 
+                # Launch isolated guest Wi-Fi NetworkAgent so apps see validated online Wi-Fi
+                NETAG_PID=""
+                if [ -f /data/oneos_bin/oneos-net-agent.dex ]; then
+                    CLASSPATH=/data/oneos_bin/oneos-net-agent.dex /system/bin/app_process64 /system/bin OneosNetAgent > /data/local/tmp/net_agent.log 2>&1 &
+                    NETAG_PID=\$!
+                    sleep 0.5
+                fi
+
                 # Launch native 120 Hz 10-finger Binder multi-touch injector (stays alive across Standby/Resume)
                 INJ_PID=""
                 if [ -x /data/oneos_bin/oneos-input-injector ]; then
@@ -439,6 +463,7 @@ set +e
                     sleep 0.5
                 done
                 [ -n \"\$INJ_PID\" ] && kill -TERM \"\$INJ_PID\" 2>/dev/null || true
+                [ -n \"\$NETAG_PID\" ] && kill -TERM \"\$NETAG_PID\" 2>/dev/null || true
                 echo '=== ERVINOS v2 LIVE BRIDGE STOPPED CLEANLY ==='
             fi
         fi
@@ -490,6 +515,8 @@ set +e
     [ -n \"\$INSTALLD_PID\" ] && kill -TERM \$INSTALLD_PID 2>/dev/null || true
     [ -n \"\$IDMAP_PID\" ] && kill -TERM \$IDMAP_PID 2>/dev/null || true
     [ -n \"\$SWCODEC_PID\" ] && kill -TERM \$SWCODEC_PID 2>/dev/null || true
+    [ -n \"\$CAMSRV_PID\" ] && kill -TERM \$CAMSRV_PID 2>/dev/null || true
+    [ -n \"\$CAMPROV_PID\" ] && kill -TERM \$CAMPROV_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && kill -TERM \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && kill -TERM \$APEX_PID 2>/dev/null || true
     [ -n \"\$HEALTH_PID\" ] && kill -TERM \$HEALTH_PID 2>/dev/null || true
@@ -500,6 +527,8 @@ set +e
     [ -n \"\$INSTALLD_PID\" ] && kill -KILL \$INSTALLD_PID 2>/dev/null || true
     [ -n \"\$IDMAP_PID\" ] && kill -KILL \$IDMAP_PID 2>/dev/null || true
     [ -n \"\$SWCODEC_PID\" ] && kill -KILL \$SWCODEC_PID 2>/dev/null || true
+    [ -n \"\$CAMSRV_PID\" ] && kill -KILL \$CAMSRV_PID 2>/dev/null || true
+    [ -n \"\$CAMPROV_PID\" ] && kill -KILL \$CAMPROV_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && kill -KILL \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && kill -KILL \$APEX_PID 2>/dev/null || true
     [ -n \"\$HEALTH_PID\" ] && kill -KILL \$HEALTH_PID 2>/dev/null || true
@@ -509,6 +538,8 @@ set +e
     [ -n \"\$INSTALLD_PID\" ] && wait \$INSTALLD_PID 2>/dev/null || true
     [ -n \"\$IDMAP_PID\" ] && wait \$IDMAP_PID 2>/dev/null || true
     [ -n \"\$SWCODEC_PID\" ] && wait \$SWCODEC_PID 2>/dev/null || true
+    [ -n \"\$CAMSRV_PID\" ] && wait \$CAMSRV_PID 2>/dev/null || true
+    [ -n \"\$CAMPROV_PID\" ] && wait \$CAMPROV_PID 2>/dev/null || true
     [ -n \"\$PROP_PID\" ] && wait \$PROP_PID 2>/dev/null || true
     [ -n \"\$APEX_PID\" ] && wait \$APEX_PID 2>/dev/null || true
     [ -n \"\$HEALTH_PID\" ] && wait \$HEALTH_PID 2>/dev/null || true

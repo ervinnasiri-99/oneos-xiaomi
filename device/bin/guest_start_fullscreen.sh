@@ -48,18 +48,24 @@ fi
 WD_PID=""
 TR_PID=""
 PR_PID=""
+CAM_PID=""
+AUD_PID=""
 GUEST_PID=""
 
 cleanup_phase2() {
-    # 1. Release physical touch and fullscreen overlay FIRST (< 16 ms return to HyperOS 3)
+    # 1. Release physical touch, fullscreen overlay, camera, and audio FIRST (< 16 ms return to HyperOS 3)
     [ -n "$TR_PID" ] && kill -TERM "$TR_PID" 2>/dev/null || true
     [ -n "$PR_PID" ] && kill -TERM "$PR_PID" 2>/dev/null || true
+    [ -n "$CAM_PID" ] && kill -TERM "$CAM_PID" 2>/dev/null || true
+    [ -n "$AUD_PID" ] && kill -TERM "$AUD_PID" 2>/dev/null || true
     [ -n "$WD_PID" ] && kill -TERM "$WD_PID" 2>/dev/null || true
     sleep 0.25
     [ -n "$TR_PID" ] && kill -KILL "$TR_PID" 2>/dev/null || true
     [ -n "$PR_PID" ] && kill -KILL "$PR_PID" 2>/dev/null || true
+    [ -n "$CAM_PID" ] && kill -KILL "$CAM_PID" 2>/dev/null || true
+    [ -n "$AUD_PID" ] && kill -KILL "$AUD_PID" 2>/dev/null || true
     [ -n "$WD_PID" ] && kill -KILL "$WD_PID" 2>/dev/null || true
-    rm -f "$RUN_DIR/watchdog.confirm" "$IPC_DIR/frame.sock"
+    rm -f "$RUN_DIR/watchdog.confirm" "$IPC_DIR/frame.sock" "$IPC_DIR/camera.sock" "$IPC_DIR/audio.sock"
 
     if [ "$STANDBY" = "1" ]; then
         echo "[$(date '+%F %T')] ErvinOS Standby: HyperOS 3 active; $GUEST warm in RAM (<1s resume)" | tee -a "$LOG"
@@ -152,6 +158,16 @@ touch "$IPC_DIR/guest.nudge" 2>/dev/null || true
 "$BASE/bin/oneos-touch-router" --width 1080 --height 2392 \
     --out-sock "$IPC_DIR/touch.sock" >> "$LOG" 2>&1 &
 TR_PID=$!
+
+# Start host-safe Camera2 NDK bridge (Back + Front cameras) and AAudio PCM sink
+if [ -x "$BASE/bin/oneos-camera-bridge" ]; then
+    "$BASE/bin/oneos-camera-bridge" --sock "$IPC_DIR/camera.sock" >> "$LOG" 2>&1 &
+    CAM_PID=$!
+fi
+if [ -x "$BASE/bin/oneos-audio-sink" ]; then
+    "$BASE/bin/oneos-audio-sink" --sock "$IPC_DIR/audio.sock" >> "$LOG" 2>&1 &
+    AUD_PID=$!
+fi
 
 echo "ERVINOS_FULLSCREEN_ACTIVE=1 guest=$GUEST hz=${REFRESH_HZ} standby=${STANDBY} warm_resume=${WARM_RESUME} timeout=${TIMEOUT}s" | tee -a "$LOG"
 

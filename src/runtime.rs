@@ -79,6 +79,10 @@ pub fn deploy_runtime(adb: &AdbClient, repo_dir: &Path) -> Result<()> {
         "oneos-touch-router",
         "oneos-display-presenter",
         "oneos-input-injector",
+        "oneos-camera-bridge",
+        "oneos-camera-provider",
+        "oneos-audio-sink",
+        "oneos-net-agent.dex",
     ] {
         let local_bin = repo_dir
             .join("device")
