@@ -135,14 +135,84 @@ static binder_status_t stub_onTransact(
     return STATUS_OK;
 }
 
+static AIBinder *g_vold_listener = NULL;
+static AIBinder_Class *g_vold_listener_cls = NULL;
+
+static void vold_notify_str_int_str_str_int(AIBinder *cb, uint32_t tx,
+                                            const char *a, int32_t b,
+                                            const char *c, const char *d, int32_t e) {
+    AParcel *in = NULL, *out = NULL;
+    if (AIBinder_prepareTransaction(cb, &in) == STATUS_OK && in) {
+        AParcel_writeString(in, a, (int32_t)strlen(a));
+        AParcel_writeInt32(in, b);
+        AParcel_writeString(in, c, (int32_t)strlen(c));
+        AParcel_writeString(in, d, (int32_t)strlen(d));
+        AParcel_writeInt32(in, e);
+        (void)AIBinder_transact(cb, FIRST_CALL_TRANSACTION + tx - 1, &in, &out, FLAG_ONEWAY);
+        if (out) AParcel_delete(out);
+    }
+}
+
+static void vold_notify_str_str(AIBinder *cb, uint32_t tx, const char *a, const char *b) {
+    AParcel *in = NULL, *out = NULL;
+    if (AIBinder_prepareTransaction(cb, &in) == STATUS_OK && in) {
+        AParcel_writeString(in, a, (int32_t)strlen(a));
+        AParcel_writeString(in, b, (int32_t)strlen(b));
+        (void)AIBinder_transact(cb, FIRST_CALL_TRANSACTION + tx - 1, &in, &out, FLAG_ONEWAY);
+        if (out) AParcel_delete(out);
+    }
+}
+
+static void vold_notify_str_int_int(AIBinder *cb, uint32_t tx, const char *a, int32_t b, int32_t c) {
+    AParcel *in = NULL, *out = NULL;
+    if (AIBinder_prepareTransaction(cb, &in) == STATUS_OK && in) {
+        AParcel_writeString(in, a, (int32_t)strlen(a));
+        AParcel_writeInt32(in, b);
+        AParcel_writeInt32(in, c);
+        (void)AIBinder_transact(cb, FIRST_CALL_TRANSACTION + tx - 1, &in, &out, FLAG_ONEWAY);
+        if (out) AParcel_delete(out);
+    }
+}
+
+static void vold_emit_emulated_storage(void) {
+    if (!g_vold_listener) return;
+    /* Expose strictly isolated guest /data/media -> /storage/emulated/0 (ZERO host storage access!) */
+    vold_notify_str_int_str_str_int(g_vold_listener, 5 /* onVolumeCreated */,
+                                    "emulated;0", 2 /* TYPE_EMULATED */, "", "", 0);
+    vold_notify_str_str(g_vold_listener, 8 /* onVolumePathChanged */,
+                        "emulated;0", "/storage/emulated");
+    vold_notify_str_str(g_vold_listener, 9 /* onVolumeInternalPathChanged */,
+                        "emulated;0", "/data/media");
+    vold_notify_str_int_int(g_vold_listener, 6 /* onVolumeStateChanged */,
+                            "emulated;0", 2 /* STATE_MOUNTED */, 0);
+    fprintf(stderr, "[oneos-vold] emitted isolated emulated;0 volume (STATE_MOUNTED -> /storage/emulated)\n");
+    fflush(stderr);
+}
+
 static binder_status_t vold_onTransact(
     AIBinder *binder, transaction_code_t code, const AParcel *in, AParcel *out)
 {
     (void)binder;
-    (void)in;
     int32_t method = (int32_t)(code - FIRST_CALL_TRANSACTION + 1);
     fprintf(stderr, "[oneos-vold] method=%d\n", method);
     fflush(stderr);
+    if (method == 1) { /* IVold::setListener(IVoldListener) */
+        AIBinder *cb = NULL;
+        if (AParcel_readStrongBinder(in, &cb) == STATUS_OK && cb) {
+            if (g_vold_listener_cls) AIBinder_associateClass(cb, g_vold_listener_cls);
+            if (g_vold_listener) AIBinder_decStrong(g_vold_listener);
+            g_vold_listener = cb;
+            vold_emit_emulated_storage();
+        }
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
+    if (method == 4 || method == 7 || method == 8 || method == 15) {
+        /* reset / onUserAdded / onUserStarted / mount -> ensure emulated;0 stays mounted */
+        vold_emit_emulated_storage();
+        AParcel_writeInt32(out, 0);
+        return STATUS_OK;
+    }
     return stub_onTransact(binder, code, in, out);
 }
 
@@ -793,6 +863,9 @@ int main(void) {
         g_ks_op = AIBinder_new(ks_op_cls, NULL);
         if (g_ks_op && mark_vintf) mark_vintf(g_ks_op);
     }
+    g_vold_listener_cls = AIBinder_Class_define(
+        "android.os.IVoldListener",
+        dummy_onCreate, dummy_onDestroy, stub_onTransact);
     AIBinder_Class *dns_u_cls = AIBinder_Class_define(
         "android.net.resolv.unstable.descriptor.IDnsResolverUnstable",
         dummy_onCreate, dummy_onDestroy, stub_onTransact);

@@ -155,7 +155,8 @@ set +e
     fi
     \"\$BB\" mount --bind \"\$BDIR\" \"\$ROOTFS/dev/binderfs\"
     \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/dev/socket\"
-    for lsock in logdw logdr; do
+    # Bridge read-only logging + host DNS/fwmark sockets so guest apps get real Wi-Fi DNS without mutating host netd
+    for lsock in logdw logdr dnsproxyd fwmarkd; do
         if [ -S \"/dev/socket/\$lsock\" ]; then
             touch \"\$ROOTFS/dev/socket/\$lsock\"
             \"\$BB\" mount --bind \"/dev/socket/\$lsock\" \"\$ROOTFS/dev/socket/\$lsock\"
@@ -205,9 +206,15 @@ set +e
     \"\$GBB\" mount --bind /data/misc/profiles/cur /data_mirror/cur_profiles 2>/dev/null || true
     \"\$GBB\" mount --bind /data/misc/profiles/ref /data_mirror/ref_profiles 2>/dev/null || true
     \"\$GBB\" mount -t tmpfs tmpfs /storage 2>/dev/null || true
-    mkdir -p /storage/emulated/0
-    \"\$GBB\" mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
-    \"\$GBB\" mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null || true
+    mkdir -p /data/media/0/DCIM/Camera /data/media/0/Pictures /data/media/0/Download /data/media/0/Movies /data/media/0/Music /data/media/0/Documents
+    chown -R 1023:1023 /data/media 2>/dev/null || true
+    chmod -R 0775 /data/media 2>/dev/null || true
+    mkdir -p /storage/emulated /mnt/user/0/emulated/0 /mnt/pass_through/0/emulated/0 /mnt/installer/0/emulated/0 /mnt/androidwritable/0/emulated/0
+    \"\$GBB\" mount --bind /data/media /storage/emulated 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/media/0 /mnt/user/0/emulated/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/media/0 /mnt/pass_through/0/emulated/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/media/0 /mnt/installer/0/emulated/0 2>/dev/null || true
+    \"\$GBB\" mount --bind /data/media/0 /mnt/androidwritable/0/emulated/0 2>/dev/null || true
 
     export PATH=/system/bin:/system/xbin
     export TMPDIR=/data/local/tmp
@@ -407,6 +414,7 @@ set +e
                 # Keep Bluetooth enabled as a package (required by BluetoothManagerService) but OFF, and disable vendorless NFC
                 timeout 3 /system/bin/settings put global bluetooth_on 0 >/dev/null 2>&1 || true
                 timeout 3 /system/bin/settings put global ble_scan_always_enabled 0 >/dev/null 2>&1 || true
+                timeout 3 /system/bin/settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
                 timeout 3 /system/bin/svc bluetooth disable >/dev/null 2>&1 || true
                 timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
 
