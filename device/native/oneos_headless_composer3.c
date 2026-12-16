@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -34,6 +35,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DESC_COMPOSER  "android.hardware.graphics.composer3.IComposer"
@@ -62,8 +64,13 @@ static AIBinder_Class *g_callback_class = NULL;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_next_layer_id = 1;
-static int32_t g_active_config = 0; /* 0=120Hz, 1=90Hz, 2=60Hz */
-static const int32_t kVsyncPeriods[3] = { 8333333, 11111111, 16666666 };
+static int32_t g_active_config = 0; /* Locked single config matching ONEOS_REFRESH_HZ */
+static int32_t g_vsync_period_ns = 8333333; /* Default 120.00 Hz */
+static AIBinder *g_callback_binder = NULL;
+static volatile bool g_vsync_enabled = false;
+static pthread_mutex_t g_vsync_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_vsync_cv = PTHREAD_COND_INITIALIZER;
+static bool g_vsync_thread_started = false;
 
 typedef struct {
     bool    active;
@@ -221,13 +228,52 @@ static void store_slot_locked(int32_t slot, const int *fds, uint32_t num_fds,
     }
 }
 
-static void present_slot_locked(int32_t slot, int acq_fence_fd) {
+static int recv_present_ack(int sock, int timeout_ms) {
+    struct pollfd pfd = { sock, POLLIN, 0 };
+    if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN)) {
+        return -1;
+    }
+    OneosFrameAck ack;
+    struct iovec iov;
+    iov.iov_base = &ack;
+    iov.iov_len  = sizeof(ack);
+
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov        = &iov;
+    mh.msg_iovlen     = 1;
+    mh.msg_control    = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
+    int out_fd = -1;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm != NULL; cm = CMSG_NXTHDR(&mh, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            const int *src = (const int *)CMSG_DATA(cm);
+            for (size_t i = 0; i < cnt; i++) {
+                if (out_fd < 0) out_fd = src[i];
+                else if (src[i] >= 0) close(src[i]);
+            }
+        }
+    }
+    if (n != (ssize_t)sizeof(ack) || ack.magic != ONEOS_FRAME_MAGIC || ack.type != ONEOS_MSG_PRESENT_ACK) {
+        if (out_fd >= 0) close(out_fd);
+        return -1;
+    }
+    return out_fd;
+}
+
+static int present_slot_locked(int32_t slot, int acq_fence_fd) {
     if (slot < 0 || slot >= ONEOS_MAX_SLOTS || !g_slots[slot].valid) {
         if (acq_fence_fd >= 0) close(acq_fence_fd);
-        return;
+        return -1;
     }
     g_last_slot = slot;
     g_presented_frames++;
+    int pres_fence = -1;
     if (ensure_presenter_connected_locked()) {
         OneosFrameMsg m;
         memset(&m, 0, sizeof(m));
@@ -240,9 +286,18 @@ static void present_slot_locked(int32_t slot, int acq_fence_fd) {
         m.num_fds = (acq_fence_fd >= 0) ? 1U : 0U;
         if (!send_frame_msg(g_sock_fd, &m, (acq_fence_fd >= 0) ? &acq_fence_fd : NULL, m.num_fds)) {
             disconnect_presenter_locked();
+        } else {
+            /* Receive hardware presentFence from host ASurfaceTransaction_setOnComplete (prevents buffer overwrite!) */
+            pres_fence = recv_present_ack(g_sock_fd, 30);
         }
     }
+    if (g_presented_frames <= 8) {
+        fprintf(stderr, "[oneos-hc3] present frame=%" PRIu64 " slot=%d acq_fence=%d pres_fence=%d\n",
+                g_presented_frames, slot, acq_fence_fd, pres_fence);
+        fflush(stderr);
+    }
     if (acq_fence_fd >= 0) close(acq_fence_fd);
+    return pres_fence;
 }
 
 static void track_layer_locked(int64_t id) {
@@ -377,6 +432,20 @@ static void write_changed_composition_types(AParcel *out, int64_t display,
     AParcel_setDataPosition(out, c_end);
 }
 
+static void write_present_fence(AParcel *out, int64_t display, int fence_fd) {
+    AParcel_writeInt32(out, 1); /* non-null CommandResultPayload */
+    AParcel_writeInt32(out, 3); /* union tag = presentFence (3) */
+    AParcel_writeInt32(out, 1); /* non-null PresentFence */
+    int32_t pf_start = AParcel_getDataPosition(out);
+    AParcel_writeInt32(out, 0);
+    AParcel_writeInt64(out, display);
+    AParcel_writeParcelFileDescriptor(out, fence_fd);
+    int32_t pf_end = AParcel_getDataPosition(out);
+    AParcel_setDataPosition(out, pf_start);
+    AParcel_writeInt32(out, pf_end - pf_start);
+    AParcel_setDataPosition(out, pf_end);
+}
+
 static void write_present_or_validate(AParcel *out, int64_t display, int32_t result) {
     AParcel_writeInt32(out, 1); /* non-null CommandResultPayload */
     AParcel_writeInt32(out, 5); /* union tag = presentOrValidateResult (5) */
@@ -389,6 +458,48 @@ static void write_present_or_validate(AParcel *out, int64_t display, int32_t res
     AParcel_setDataPosition(out, pv_start);
     AParcel_writeInt32(out, pv_end - pv_start);
     AParcel_setDataPosition(out, pv_end);
+}
+
+static void *vsync_thread_fn(void *arg) {
+    (void)arg;
+    struct timespec next_ts;
+    clock_gettime(CLOCK_MONOTONIC, &next_ts);
+    for (;;) {
+        pthread_mutex_lock(&g_vsync_mu);
+        while (!g_vsync_enabled || !g_callback_binder) {
+            pthread_cond_wait(&g_vsync_cv, &g_vsync_mu);
+            clock_gettime(CLOCK_MONOTONIC, &next_ts);
+        }
+        AIBinder *cb = g_callback_binder;
+        AIBinder_incStrong(cb);
+        int32_t period = g_vsync_period_ns;
+        pthread_mutex_unlock(&g_vsync_mu);
+
+        next_ts.tv_nsec += period;
+        if (next_ts.tv_nsec >= 1000000000L) {
+            next_ts.tv_sec += next_ts.tv_nsec / 1000000000L;
+            next_ts.tv_nsec %= 1000000000L;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
+
+        if (g_vsync_enabled) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+            AParcel *in = NULL;
+            AParcel *out = NULL;
+            if (AIBinder_prepareTransaction(cb, &in) == STATUS_OK && in) {
+                AParcel_writeInt64(in, 0);
+                AParcel_writeInt64(in, now_ns);
+                AParcel_writeInt32(in, period);
+                /* IComposerCallback::onVsync = tx 4, FLAG_ONEWAY (1) */
+                (void)AIBinder_transact(cb, FIRST_CALL_TRANSACTION + 3, &in, &out, FLAG_ONEWAY);
+                if (out) AParcel_delete(out);
+            }
+        }
+        AIBinder_decStrong(cb);
+    }
+    return NULL;
 }
 
 static void send_hotplug_sync(AIBinder *cb) {
@@ -458,7 +569,19 @@ static binder_status_t client_onTransact(
             int32_t cfg = 0;
             AParcel_readInt64(in, &disp);
             AParcel_readInt32(in, &cfg);
-            if (cfg >= 0 && cfg < 3) g_active_config = cfg;
+            g_active_config = 0; /* Locked to requested refresh rate */
+            write_no_exception(out);
+            return STATUS_OK;
+        }
+        case 40: { /* setVsyncEnabled(long display, bool enabled) */
+            int64_t disp = 0;
+            bool en = false;
+            AParcel_readInt64(in, &disp);
+            AParcel_readBool(in, &en);
+            pthread_mutex_lock(&g_vsync_mu);
+            g_vsync_enabled = en;
+            if (en) pthread_cond_signal(&g_vsync_cv);
+            pthread_mutex_unlock(&g_vsync_mu);
             write_no_exception(out);
             return STATUS_OK;
         }
@@ -472,7 +595,6 @@ static binder_status_t client_onTransact(
         case 37: /* setDisplayedContentSamplingEnabled */
         case 38: /* setPowerMode */
         case 39: /* setReadbackBuffer */
-        case 40: /* setVsyncEnabled */
         case 41: /* setIdleTimerEnabled */
         case 45: /* setRefreshRateChangedCallbackDebugEnabled */
             write_no_exception(out);
@@ -572,9 +694,10 @@ static binder_status_t client_onTransact(
             bool pov_validated = do_pov && (send_changed || !got_target);
             bool do_actual_present = do_present || (do_pov && !pov_validated);
 
+            int pres_fence = -1;
             if (do_actual_present) {
                 int32_t pslot = got_target ? target_slot : g_last_slot;
-                present_slot_locked(pslot, target_fence);
+                pres_fence = present_slot_locked(pslot, target_fence);
                 target_fence = -1;
             } else if (target_fence >= 0) {
                 close(target_fence);
@@ -583,13 +706,17 @@ static binder_status_t client_onTransact(
             pthread_mutex_unlock(&g_lock);
 
             write_no_exception(out);
-            int32_t res_count = (send_changed ? 1 : 0) + (do_pov ? 1 : 0);
+            int32_t res_count = (send_changed ? 1 : 0) + (do_pov ? 1 : 0) + (pres_fence >= 0 ? 1 : 0);
             AParcel_writeInt32(out, res_count);
             if (send_changed) {
                 write_changed_composition_types(out, target_disp, all_layers, n_all_layers);
             }
             if (do_pov) {
                 write_present_or_validate(out, target_disp, pov_validated ? 0 /* Validated */ : 1 /* Presented */);
+            }
+            if (pres_fence >= 0) {
+                write_present_fence(out, target_disp, pres_fence);
+                close(pres_fence);
             }
             return STATUS_OK;
         }
@@ -616,7 +743,7 @@ static binder_status_t client_onTransact(
             switch (attr) {
                 case 1: val = 1080; break;                  /* WIDTH */
                 case 2: val = 2392; break;                  /* HEIGHT */
-                case 3: val = kVsyncPeriods[cfg]; break;    /* VSYNC_PERIOD (120/90/60 Hz) */
+                case 3: val = g_vsync_period_ns; break;     /* VSYNC_PERIOD (locked 120/90/60 Hz) */
                 case 4: val = 450000; break;                /* DPI_X (450 * 1000) */
                 case 5: val = 450000; break;                /* DPI_Y (450 * 1000) */
                 case 6: val = 0; break;                     /* CONFIG_GROUP */
@@ -635,12 +762,10 @@ static binder_status_t client_onTransact(
             AParcel_writeInt32(out, 0);
             return STATUS_OK;
 
-        case 11: { /* getDisplayConfigs -> int[] (0=120Hz, 1=90Hz, 2=60Hz) */
+        case 11: { /* getDisplayConfigs -> int[] (single locked config 0 at requested Hz!) */
             write_no_exception(out);
-            AParcel_writeInt32(out, 3);
-            AParcel_writeInt32(out, 0);
             AParcel_writeInt32(out, 1);
-            AParcel_writeInt32(out, 2);
+            AParcel_writeInt32(out, 0);
             return STATUS_OK;
         }
         case 12: /* getDisplayConnectionType -> INTERNAL (0) */
@@ -661,7 +786,7 @@ static binder_status_t client_onTransact(
         }
         case 15: /* getDisplayVsyncPeriod -> int */
             write_no_exception(out);
-            AParcel_writeInt32(out, kVsyncPeriods[g_active_config]);
+            AParcel_writeInt32(out, g_vsync_period_ns);
             return STATUS_OK;
 
         case 19: { /* getHdrCapabilities */
@@ -701,7 +826,18 @@ static binder_status_t client_onTransact(
             fprintf(stderr, "[oneos-hc3] registerCallback(cb=%p)\n", (void *)cb);
             if (cb) {
                 send_hotplug_sync(cb);
-                AIBinder_decStrong(cb);
+                pthread_mutex_lock(&g_vsync_mu);
+                if (g_callback_binder) AIBinder_decStrong(g_callback_binder);
+                g_callback_binder = cb; /* keep strong ref for 120Hz onVsync thread */
+                if (!g_vsync_thread_started) {
+                    pthread_t vt;
+                    if (pthread_create(&vt, NULL, vsync_thread_fn, NULL) == 0) {
+                        pthread_detach(vt);
+                        g_vsync_thread_started = true;
+                    }
+                }
+                pthread_cond_signal(&g_vsync_cv);
+                pthread_mutex_unlock(&g_vsync_mu);
             }
             write_no_exception(out);
             return STATUS_OK;
@@ -753,9 +889,9 @@ int main(void) {
     const char *env_hz = getenv("ONEOS_REFRESH_HZ");
     if (env_hz) {
         int hz = atoi(env_hz);
-        if (hz <= 60) g_active_config = 2;
-        else if (hz <= 90) g_active_config = 1;
-        else g_active_config = 0;
+        if (hz <= 60) g_vsync_period_ns = 16666666;
+        else if (hz <= 90) g_vsync_period_ns = 11111111;
+        else g_vsync_period_ns = 8333333; /* Locked 120.00 Hz */
     }
 
     void *h = dlopen("libbinder_ndk.so", RTLD_NOW);

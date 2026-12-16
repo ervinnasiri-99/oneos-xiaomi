@@ -19,12 +19,14 @@
 #endif
 #include "oneos_frame_proto.h"
 
+#include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/surface_control.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -63,6 +66,20 @@ using fn_stx_set_frame_rate = void (*)(
     ASurfaceControl *sc,
     float frameRate,
     int8_t compatibility);
+
+using fn_stx_set_frame_rate_strategy = void (*)(
+    ASurfaceTransaction *tx,
+    ASurfaceControl *sc,
+    float frameRate,
+    int8_t compatibility,
+    int8_t changeFrameRateStrategy);
+
+using fn_stx_set_back_pressure = void (*)(
+    ASurfaceTransaction *tx,
+    ASurfaceControl *sc,
+    bool enableBackPressure);
+
+using fn_binder_start_pool = void (*)();
 
 /* Non-trivial ABI mirrors so ARM64 clang++ passes return sp<T> via x8 (sret)
  * and by-value LayerMetadata via indirect pointer in x7. */
@@ -99,6 +116,7 @@ struct GuiSyms {
     void *libutils;
     void *libnw;
     void *libandroid;
+    void *libbinder;
     fn_scc_get_default get_default;
     fn_scc_create_surface create_surface;
     fn_str8_ctor str8_ctor;
@@ -106,6 +124,9 @@ struct GuiSyms {
     fn_ahwb_create_from_handle ahwb_create_from_handle;
     fn_ahwb_get_native_handle ahwb_get_native_handle;
     fn_stx_set_frame_rate stx_set_frame_rate;
+    fn_stx_set_frame_rate_strategy stx_set_frame_rate_strategy;
+    fn_stx_set_back_pressure stx_set_back_pressure;
+    fn_binder_start_pool binder_start_pool;
 };
 
 static bool load_gui_syms(GuiSyms *g) {
@@ -114,6 +135,7 @@ static bool load_gui_syms(GuiSyms *g) {
     g->libutils = dlopen("/system/lib64/libutils.so", RTLD_NOW);
     g->libnw = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
     g->libandroid = dlopen("libandroid.so", RTLD_NOW);
+    g->libbinder = dlopen("libbinder_ndk.so", RTLD_NOW);
     if (!g->libgui || !g->libutils) {
         fprintf(stderr, "PRESENTER_ERR=dlopen_failed gui=%p utils=%p err=%s\n",
                 g->libgui, g->libutils, dlerror());
@@ -137,6 +159,14 @@ static bool load_gui_syms(GuiSyms *g) {
     if (g->libandroid) {
         g->stx_set_frame_rate = reinterpret_cast<fn_stx_set_frame_rate>(
             dlsym(g->libandroid, "ASurfaceTransaction_setFrameRate"));
+        g->stx_set_frame_rate_strategy = reinterpret_cast<fn_stx_set_frame_rate_strategy>(
+            dlsym(g->libandroid, "ASurfaceTransaction_setFrameRateWithChangeStrategy"));
+        g->stx_set_back_pressure = reinterpret_cast<fn_stx_set_back_pressure>(
+            dlsym(g->libandroid, "ASurfaceTransaction_setEnableBackPressure"));
+    }
+    if (g->libbinder) {
+        g->binder_start_pool = reinterpret_cast<fn_binder_start_pool>(
+            dlsym(g->libbinder, "ABinderProcess_startThreadPool"));
     }
     return g->get_default && g->create_surface && g->str8_ctor && g->str8_dtor;
 }
@@ -245,6 +275,83 @@ static int recv_frame_msg(int fd, OneosFrameMsg *msg, int *fds_out, uint32_t *nu
     return 1;
 }
 
+struct PresentAckCtx {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    ASurfaceControl *sc;
+    bool completed;
+    int  refs;
+    int  fence_fd;
+};
+
+static void ack_ctx_release(PresentAckCtx *ctx) {
+    pthread_mutex_lock(&ctx->mu);
+    ctx->refs--;
+    bool do_free = (ctx->refs <= 0);
+    int fd_to_close = do_free ? ctx->fence_fd : -1;
+    if (do_free) ctx->fence_fd = -1;
+    pthread_mutex_unlock(&ctx->mu);
+    if (fd_to_close >= 0) close(fd_to_close);
+    if (do_free) {
+        pthread_cond_destroy(&ctx->cv);
+        pthread_mutex_destroy(&ctx->mu);
+        free(ctx);
+    }
+}
+
+static void on_tx_complete(void *context, ASurfaceTransactionStats *stats) {
+    PresentAckCtx *ctx = reinterpret_cast<PresentAckCtx *>(context);
+    if (!ctx) return;
+    int pf = stats ? ASurfaceTransactionStats_getPresentFenceFd(stats) : -1;
+    int rf = (stats && ctx->sc) ? ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, ctx->sc) : -1;
+    int chosen = (pf >= 0) ? pf : rf;
+    if (pf >= 0 && rf >= 0) close(rf);
+
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->refs > 1) {
+        ctx->fence_fd = chosen;
+        chosen = -1;
+    }
+    ctx->completed = true;
+    pthread_cond_signal(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+
+    if (chosen >= 0) close(chosen);
+    ack_ctx_release(ctx);
+}
+
+static bool send_present_ack(int fd, int32_t slot, int fence_fd) {
+    OneosFrameAck ack;
+    memset(&ack, 0, sizeof(ack));
+    ack.magic     = ONEOS_FRAME_MAGIC;
+    ack.type      = ONEOS_MSG_PRESENT_ACK;
+    ack.slot      = slot;
+    ack.has_fence = (fence_fd >= 0) ? 1U : 0U;
+
+    struct iovec iov;
+    iov.iov_base = &ack;
+    iov.iov_len  = sizeof(ack);
+
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov    = &iov;
+    mh.msg_iovlen = 1;
+
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    if (fence_fd >= 0) {
+        memset(cbuf, 0, sizeof(cbuf));
+        mh.msg_control    = cbuf;
+        mh.msg_controllen = sizeof(cbuf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type  = SCM_RIGHTS;
+        cm->cmsg_len   = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fence_fd, sizeof(int));
+    }
+    ssize_t n = sendmsg(fd, &mh, MSG_NOSIGNAL);
+    return n == static_cast<ssize_t>(sizeof(ack));
+}
+
 static AHardwareBuffer *import_slot_dmabuf(const GuiSyms *gui, const OneosFrameMsg *m,
                                            const int *fds, uint32_t num_fds,
                                            uint32_t probed_stride)
@@ -266,15 +373,22 @@ static AHardwareBuffer *import_slot_dmabuf(const GuiSyms *gui, const OneosFrameM
     desc.height = m->height ? m->height : 2392;
     desc.layers = 1;
     desc.format = m->format ? m->format : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    /* Match guest FramebufferSurface usage (0x1A00 = HW_FB|HW_COMPOSER|HW_RENDER) + GPU_SAMPLED_IMAGE */
     desc.usage  = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
                   AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-                  AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+                  AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
+                  0x1000ULL /* GRALLOC_USAGE_HW_FB */;
     desc.stride = m->stride ? m->stride : probed_stride;
 
     AHardwareBuffer *out_hb = nullptr;
     int rc = gui->ahwb_create_from_handle(&desc, nh, 3 /* CLONE */, &out_hb);
     if (rc != 0 || !out_hb) {
-        /* Fallback with minimal GPU_SAMPLED_IMAGE usage if gralloc validates usage strictly */
+        desc.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                     AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+        rc = gui->ahwb_create_from_handle(&desc, nh, 3 /* CLONE */, &out_hb);
+    }
+    if (rc != 0 || !out_hb) {
         desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
         rc = gui->ahwb_create_from_handle(&desc, nh, 3 /* CLONE */, &out_hb);
     }
@@ -407,11 +521,24 @@ int main(int argc, char **argv) {
         return 4;
     }
 
+    if (gui.binder_start_pool) {
+        gui.binder_start_pool();
+    }
+
     ASurfaceTransaction *tx = ASurfaceTransaction_create();
     ASurfaceTransaction_setZOrder(tx, sc, 0x3fffffff);
     ASurfaceTransaction_setVisibility(tx, sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-    if (gui.stx_set_frame_rate && refresh_hz > 0.0f) {
-        gui.stx_set_frame_rate(tx, sc, refresh_hz, 0 /* DEFAULT */);
+    ASurfaceTransaction_setBufferTransparency(tx, sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    if (gui.stx_set_back_pressure) {
+        gui.stx_set_back_pressure(tx, sc, true);
+    }
+    if (refresh_hz > 0.0f) {
+        if (gui.stx_set_frame_rate_strategy) {
+            /* FIXED_SOURCE (1) + CHANGE_FRAME_RATE_ALWAYS (1) locks host AMOLED at 120Hz */
+            gui.stx_set_frame_rate_strategy(tx, sc, refresh_hz, 1, 1);
+        } else if (gui.stx_set_frame_rate) {
+            gui.stx_set_frame_rate(tx, sc, refresh_hz, 1);
+        }
     }
     ASurfaceTransaction_apply(tx);
     ASurfaceTransaction_delete(tx);
@@ -486,14 +613,60 @@ int main(int argc, char **argv) {
                         for (uint32_t i = 1; i < nf; i++) close(fds[i]);
                         AHardwareBuffer *hb = slot_hbs[m.slot];
                         if (hb) {
+                            PresentAckCtx *actx = reinterpret_cast<PresentAckCtx *>(calloc(1, sizeof(PresentAckCtx)));
+                            if (actx) {
+                                pthread_mutex_init(&actx->mu, nullptr);
+                                pthread_condattr_t cattr;
+                                pthread_condattr_init(&cattr);
+                                pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+                                pthread_cond_init(&actx->cv, &cattr);
+                                pthread_condattr_destroy(&cattr);
+                                actx->sc = sc;
+                                actx->completed = false;
+                                actx->refs = 2; /* caller + on_tx_complete callback */
+                                actx->fence_fd = -1;
+                            }
+
                             ASurfaceTransaction *ftx = ASurfaceTransaction_create();
-                            /* ASurfaceTransaction_setBuffer takes ownership of fence when >= 0 */
+                            /* ASurfaceTransaction_setBuffer takes ownership of acquire fence when >= 0 */
                             ASurfaceTransaction_setBuffer(ftx, sc, hb, fence);
+                            ASurfaceTransaction_setBufferTransparency(ftx, sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                            ASurfaceTransaction_setBufferDataSpace(ftx, sc, ADATASPACE_SRGB);
+                            if (actx) {
+                                ASurfaceTransaction_setOnComplete(ftx, actx, on_tx_complete);
+                            }
                             ASurfaceTransaction_apply(ftx);
                             ASurfaceTransaction_delete(ftx);
                             frames++;
-                        } else if (fence >= 0) {
-                            close(fence);
+
+                            int out_fence = -1;
+                            if (actx) {
+                                struct timespec ts;
+                                clock_gettime(CLOCK_MONOTONIC, &ts);
+                                ts.tv_nsec += 25000000L; /* 25 ms max wait */
+                                if (ts.tv_nsec >= 1000000000L) {
+                                    ts.tv_sec += 1;
+                                    ts.tv_nsec -= 1000000000L;
+                                }
+                                pthread_mutex_lock(&actx->mu);
+                                while (!actx->completed && !g_stop) {
+                                    if (pthread_cond_timedwait(&actx->cv, &actx->mu, &ts) == ETIMEDOUT) break;
+                                }
+                                out_fence = actx->fence_fd;
+                                actx->fence_fd = -1;
+                                pthread_mutex_unlock(&actx->mu);
+                                ack_ctx_release(actx);
+                            }
+                            if (frames <= 5) {
+                                printf("PRESENTER_SYNC frame=%llu slot=%d acq_fence=%d pres_fence=%d\n",
+                                       static_cast<unsigned long long>(frames), m.slot, fence, out_fence);
+                                fflush(stdout);
+                            }
+                            send_present_ack(cli, m.slot, out_fence);
+                            if (out_fence >= 0) close(out_fence);
+                        } else {
+                            if (fence >= 0) close(fence);
+                            send_present_ack(cli, m.slot, -1);
                         }
                     } else {
                         for (uint32_t i = 0; i < nf; i++) close(fds[i]);

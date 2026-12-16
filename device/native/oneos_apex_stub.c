@@ -146,6 +146,37 @@ static binder_status_t vold_onTransact(
     return stub_onTransact(binder, code, in, out);
 }
 
+static AIBinder *g_dns_unstable = NULL;
+
+static binder_status_t dnsresolver_onTransact(
+    AIBinder *binder, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+    int32_t method = (int32_t)(code - FIRST_CALL_TRANSACTION + 1);
+    if (method == 17 && g_dns_unstable) { /* IDnsResolver::getUnstableInterface() -> IBinder */
+        AParcel_writeInt32(out, 0); /* EX_NONE */
+        AParcel_writeStrongBinder(out, g_dns_unstable);
+        return STATUS_OK;
+    }
+    return stub_onTransact(binder, code, in, out);
+}
+
+static binder_status_t netd_onTransact(
+    AIBinder *binder, transaction_code_t code, const AParcel *in, AParcel *out)
+{
+    int32_t method = (int32_t)(code - FIRST_CALL_TRANSACTION + 1);
+    if (method == 96) { /* INetd::getFwmarkForNetwork(int netId) -> MarkMaskParcel */
+        int32_t net_id = 100;
+        (void)AParcel_readInt32(in, &net_id);
+        AParcel_writeInt32(out, 0);          /* EX_NONE */
+        AParcel_writeInt32(out, 1);          /* non-null MarkMaskParcel */
+        AParcel_writeInt32(out, 12);         /* parcelable size (4 + 4 + 4) */
+        AParcel_writeInt32(out, net_id);     /* mark */
+        AParcel_writeInt32(out, 0x0000ffff); /* mask */
+        return STATUS_OK;
+    }
+    return stub_onTransact(binder, code, in, out);
+}
+
 static AIBinder *g_ks_seclevel = NULL;
 static AIBinder *g_ks_op = NULL;
 
@@ -762,6 +793,12 @@ int main(void) {
         g_ks_op = AIBinder_new(ks_op_cls, NULL);
         if (g_ks_op && mark_vintf) mark_vintf(g_ks_op);
     }
+    AIBinder_Class *dns_u_cls = AIBinder_Class_define(
+        "android.net.resolv.unstable.descriptor.IDnsResolverUnstable",
+        dummy_onCreate, dummy_onDestroy, stub_onTransact);
+    if (dns_u_cls) {
+        g_dns_unstable = AIBinder_new(dns_u_cls, NULL);
+    }
     size_t count = sizeof(kStubs) / sizeof(kStubs[0]);
     for (size_t i = 0; i < count; i++) {
         AIBinder_Class_onTransact fn = kStubs[i].is_apex ? apex_onTransact : stub_onTransact;
@@ -769,6 +806,10 @@ int main(void) {
             fn = keystore_onTransact;
         } else if (strcmp(kStubs[i].name, "vold") == 0) {
             fn = vold_onTransact;
+        } else if (strcmp(kStubs[i].name, "netd") == 0) {
+            fn = netd_onTransact;
+        } else if (strcmp(kStubs[i].name, "dnsresolver") == 0) {
+            fn = dnsresolver_onTransact;
         }
         AIBinder_Class *cls = AIBinder_Class_define(kStubs[i].desc, dummy_onCreate, dummy_onDestroy, fn);
         if (!cls) continue;

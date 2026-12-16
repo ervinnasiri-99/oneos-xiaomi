@@ -51,6 +51,13 @@ echo "[$(date '+%F %T')] Phase 1 isolated AOSP 16 pivot_root test: guest=$GUEST"
 # Prevent 100s first-boot sleep in DexOptHelper.requestCopyPreoptedFiles (RAM-only, deleted on exit)
 /data/adb/ksu/bin/resetprop -n sys.cppreopt finished 2>/dev/null || true
 
+# Prepare isolated kernel cgroup2 strictly for guest processes (0% host risk on teardown)
+CGDIR="/sys/fs/cgroup/oneos_guest"
+mkdir -p "$CGDIR/system" "$CGDIR/apps" 2>/dev/null || true
+chown 1000:1000 "$CGDIR" "$CGDIR/system" "$CGDIR/apps" 2>/dev/null || true
+chmod 0775 "$CGDIR" "$CGDIR/system" "$CGDIR/apps" 2>/dev/null || true
+echo "$CGDIR" > "$BASE/run/guest.cgroup"
+
 set +e
 "$BB" unshare -m /system/bin/sh -c "
     set -eu
@@ -60,6 +67,12 @@ set +e
     BDIR='$BDIR'
     IPC_DIR='$IPC_DIR'
     FRP_LOOP='$FRP_LOOP'
+    CGDIR='$CGDIR'
+
+    # Move ONLY this isolated container shell and all future guest descendants into oneos_guest cgroup
+    if [ -w \"\$CGDIR/cgroup.procs\" ]; then
+        echo \$\$ > \"\$CGDIR/cgroup.procs\" 2>/dev/null || true
+    fi
 
     \"\$BB\" mount --make-rprivate /
 
@@ -84,8 +97,21 @@ set +e
         [ -d \"\$ax\" ] || continue
         ax_name=\$(basename \"\$ax\")
         if [ \"\$ax_name\" = 'com.android.tethering' ] && [ -d \"\$ROOTFS/apex/com.android.tethering/priv-app\" ] && [ -d \"\$ax/priv-app\" ]; then
-            # Keep host tethering javalib/lib64 (matches host /sys/fs/bpf maps!) and overlay AOSP priv-app + etc (matches AOSP NetworkStack signature + privapp allowlist!)
-            \"\$BB\" mount --bind \"\$ax/priv-app\" \"\$ROOTFS/apex/com.android.tethering/priv-app\"
+            # Keep host tethering javalib/lib64 AND host ServiceConnectivityResources* (matches host Mainline APEX R.string IDs & BPF maps!),
+            # and overlay ONLY AOSP Tethering APK + etc (matches AOSP NetworkStack signature + privapp allowlist!)
+            \"\$BB\" mount -t tmpfs -o mode=0755 tmpfs \"\$ROOTFS/apex/com.android.tethering/priv-app\"
+            for hres in /apex/com.android.tethering/priv-app/ServiceConnectivityResources*; do
+                [ -d \"\$hres\" ] || continue
+                hres_name=\$(basename \"\$hres\")
+                mkdir -p \"\$ROOTFS/apex/com.android.tethering/priv-app/\$hres_name\"
+                \"\$BB\" mount --bind \"\$hres\" \"\$ROOTFS/apex/com.android.tethering/priv-app/\$hres_name\"
+            done
+            for gteth in \"\$ax/priv-app\"/Tethering* \"\$ax/priv-app\"/InProcessTethering*; do
+                [ -d \"\$gteth\" ] || continue
+                gteth_name=\$(basename \"\$gteth\")
+                mkdir -p \"\$ROOTFS/apex/com.android.tethering/priv-app/\$gteth_name\"
+                \"\$BB\" mount --bind \"\$gteth\" \"\$ROOTFS/apex/com.android.tethering/priv-app/\$gteth_name\"
+            done
             if [ -d \"\$ax/etc\" ] && [ -d \"\$ROOTFS/apex/com.android.tethering/etc\" ]; then
                 \"\$BB\" mount --bind \"\$ax/etc\" \"\$ROOTFS/apex/com.android.tethering/etc\"
             fi
@@ -103,6 +129,10 @@ set +e
     # shadow /dev/binderfs with ISOLATED binderfs,
     # and shadow /dev/socket with an ISOLATED tmpfs (only logdw bridged; zero access to host zygote/property_service/vold!)
     \"\$BB\" mount --rbind /sys \"\$ROOTFS/sys\"
+    # Trap guest libprocessgroup sub-cgroups strictly inside /sys/fs/cgroup/oneos_guest
+    if [ -d \"\$CGDIR\" ] && [ -d \"\$ROOTFS/sys/fs/cgroup\" ]; then
+        \"\$BB\" mount --bind \"\$CGDIR\" \"\$ROOTFS/sys/fs/cgroup\" 2>/dev/null || true
+    fi
     if \"\$BB\" mount -t bpf bpffs \"\$ROOTFS/sys/fs/bpf\" 2>/dev/null; then
         if [ -x \"\$GDATA/oneos_bin/oneos-bpf-clone\" ]; then
             chcon u:object_r:bpfloader_exec:s0 \"\$GDATA/oneos_bin/oneos-bpf-clone\" 2>/dev/null || true

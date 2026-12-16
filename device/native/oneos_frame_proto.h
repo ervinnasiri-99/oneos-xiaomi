@@ -14,6 +14,7 @@
 #define ONEOS_FRAME_MAGIC       0x3246534FU /* "OSF2" */
 #define ONEOS_MSG_DEFINE_SLOT   1U
 #define ONEOS_MSG_PRESENT       2U
+#define ONEOS_MSG_PRESENT_ACK   3U
 
 #define ONEOS_MAX_SLOTS         16
 #define ONEOS_MAX_FDS           8
@@ -31,5 +32,12 @@ typedef struct {
     uint32_t num_ints;  /* DEFINE_SLOT: native_handle numInts */
     int32_t  ints[ONEOS_MAX_INTS];
 } OneosFrameMsg;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t type;      /* ONEOS_MSG_PRESENT_ACK */
+    int32_t  slot;      /* slot presented */
+    uint32_t has_fence; /* 1 if a hardware present/release fence FD is attached via SCM_RIGHTS */
+} OneosFrameAck;
 
 #endif /* ONEOS_FRAME_PROTO_H */

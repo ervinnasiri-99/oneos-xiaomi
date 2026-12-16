@@ -25,19 +25,27 @@ fi
 sleep 0.2
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-touch-router' 2>/dev/null || true
 pkill -KILL -f '/data/adb/oneos-mi/bin/oneos-display-presenter' 2>/dev/null || true
-# Clean any orphaned guest container processes strictly inside non-host oneos-mi mount namespaces
-HOST_MNT_NS=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
-if [ -n "$HOST_MNT_NS" ]; then
-    for p in $(grep -l 'oneos-mi' /proc/[0-9]*/mountinfo 2>/dev/null | sed 's|/proc/||;s|/mountinfo||' || true); do
-        [ "$p" = "1" ] && continue
-        [ "$p" = "$$" ] && continue
-        P_NS=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
-        if [ -n "$P_NS" ] && [ "$P_NS" != "$HOST_MNT_NS" ]; then
-            kill -KILL "$p" 2>/dev/null || true
-        fi
-    done
-fi
+# NEVER scan /proc/*/mountinfo to kill PIDs! Android host daemons (vold/zygote/system_server)
+# run in private mount namespaces with shared propagation and inherit host mountinfo entries.
+# Only terminate processes explicitly launched from /data/oneos_bin/ or tracked in guest.pid/cgroup.
 pkill -KILL -f '/data/oneos_bin/' 2>/dev/null || true
+if [ -f "$BASE/run/guest.cgroup" ]; then
+    CGDIR=$(cat "$BASE/run/guest.cgroup" 2>/dev/null || true)
+    if [ "$CGDIR" = "/sys/fs/cgroup/oneos_guest" ] && [ -d "$CGDIR" ]; then
+        if [ -f "$CGDIR/cgroup.kill" ]; then
+            echo 1 > "$CGDIR/cgroup.kill" 2>/dev/null || true
+        elif [ -f "$CGDIR/cgroup.procs" ]; then
+            while read -r cp; do
+                [ -n "$cp" ] && kill -KILL "$cp" 2>/dev/null || true
+            done < "$CGDIR/cgroup.procs"
+        fi
+        sleep 0.2
+        "$BB" find "$CGDIR" -depth -type d 2>/dev/null | while read -r d; do
+            rmdir "$d" 2>/dev/null || true
+        done
+    fi
+    rm -f "$BASE/run/guest.cgroup"
+fi
 sleep 0.2
 rm -f "$BASE/run/watchdog.confirm" 2>/dev/null || true
 
