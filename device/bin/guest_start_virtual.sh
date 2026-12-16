@@ -441,6 +441,8 @@ set +e
                 timeout 3 /system/bin/settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
                 timeout 3 /system/bin/svc bluetooth disable >/dev/null 2>&1 || true
                 timeout 3 /system/bin/pm disable-user --user 0 com.android.nfc >/dev/null 2>&1 || true
+                # Mount isolated emulated;0 through StorageManagerService so PRIMARY|VISIBLE_FOR_WRITE flags are set!
+                timeout 4 /system/bin/sm mount 'emulated;0' >/dev/null 2>&1 || true
                 # Ensure Camera2 has storage + camera permissions & writable /storage/emulated/0/DCIM/Camera
                 chmod -R 0777 /data/media /storage/emulated/0 2>/dev/null || true
                 chcon -R u:object_r:media_rw_data_file:s0 /data/media 2>/dev/null || true

@@ -226,8 +226,8 @@ static binder_status_t vold_onTransact(
         AParcel_writeInt32(out, 0);
         return STATUS_OK;
     }
-    if (method == 15) {
-        /* IVold::mount -> transition emulated;0 to STATE_MOUNTED with valid path & internalPath */
+    if (method == 15 || method == 54) {
+        /* IVold::mount / unlockCeStorage -> transition emulated;0 to STATE_MOUNTED with valid path & internalPath */
         vold_emit_emulated_storage(true);
         AParcel_writeInt32(out, 0);
         return STATUS_OK;

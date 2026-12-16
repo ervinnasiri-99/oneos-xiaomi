@@ -81,16 +81,17 @@ static void init_host_power_poke(void) {
 static void poke_host_user_activity(bool force) {
     if (!g_power_svc) return;
     int64_t now_ms = now_ns() / 1000000LL;
-    if (!force && (now_ms - g_last_power_poke_ms) < 2000LL) return;
+    if (!force && (now_ms - g_last_power_poke_ms) < 5000LL) return;
     g_last_power_poke_ms = now_ms;
     AParcel *in = NULL, *out = NULL;
     if (AIBinder_prepareTransaction(g_power_svc, &in) == STATUS_OK && in) {
-        /* Android 16 IPowerManager.userActivity(int displayId, long eventTime, int event, int flags) = tx 15 */
+        /* Android 16 IPowerManager.userActivity(int displayId, long eventTime, int event, int flags) = tx 15
+         * Use FLAG_ONEWAY (non-blocking) so touch routing NEVER stalls waiting on host PowerManager! */
         AParcel_writeInt32(in, 0);      /* DEFAULT_DISPLAY */
         AParcel_writeInt64(in, now_ms); /* uptimeMillis */
         AParcel_writeInt32(in, 2);      /* USER_ACTIVITY_EVENT_TOUCH */
         AParcel_writeInt32(in, 0);      /* flags */
-        (void)AIBinder_transact(g_power_svc, 15, &in, &out, 0);
+        (void)AIBinder_transact(g_power_svc, 15, &in, &out, FLAG_ONEWAY);
         if (out) AParcel_delete(out);
     }
 }
